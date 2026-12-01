@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Update the Node.js engine range to ^22.18.0 || ^24.2.0 || ^26.0.0 || ^27.0.0-0.
+
 ## [0.20.2] - 2026-10-21
 
 ### Fixed
