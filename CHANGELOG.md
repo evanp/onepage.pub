@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Export makeApp() with explicit startup and cleanup methods so tests can use the Express app directly.
+
 ### Changed
 
 - Update the Node.js engine range to ^22.18.0 || ^24.2.0 || ^26.0.0 || ^27.0.0-0.

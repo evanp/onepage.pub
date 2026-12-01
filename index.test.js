@@ -1,5 +1,5 @@
 import { describe, before, after, it } from 'node:test'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import assert from 'node:assert'
 import querystring from 'node:querystring'
 import crypto from 'node:crypto'
@@ -8,6 +8,8 @@ import https from 'node:https'
 import fs from 'node:fs'
 import { promisify } from 'node:util'
 import { Blob } from 'node:buffer'
+import net from 'node:net'
+import { tmpdir } from 'node:os'
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = 0
 
@@ -7802,5 +7804,139 @@ describe('onepage.pub', () => {
       await assertNotFound(await seek(collection, note))
       assertRedirect(await seek(collection, missingItem), page)
     })
+  })
+})
+
+describe('Application lifecycle', () => {
+  const run = promisify(execFile)
+
+  const checkApp = async (check, props = {}) => {
+    const listener = net.createServer()
+    await new Promise((resolve, reject) => {
+      listener.once('error', reject)
+      listener.listen(0, '127.0.0.1', resolve)
+    })
+    const { port } = listener.address()
+    await new Promise((resolve, reject) => {
+      listener.close((err) => err ? reject(err) : resolve())
+    })
+    const uploadDir = await fs.promises.mkdtemp(path.join(tmpdir(), 'onepage-pub-app-'))
+
+    try {
+      const { stdout } = await run(process.execPath, ['--input-type=module', '--eval', `
+        import assert from 'node:assert'
+        import request from 'supertest'
+        import { makeApp } from './index.js'
+
+        try {
+          await (${check.toString()})(makeApp, request)
+          console.log('APP_CHECK_COMPLETE')
+        } catch (err) {
+          console.error(err)
+          process.exitCode = 1
+        }
+      `], {
+        env: {
+          ...process.env,
+          OPP_DATABASE: ':memory:',
+          OPP_HOSTNAME: 'localhost',
+          OPP_PORT: String(port),
+          OPP_ORIGIN: 'https://local.example',
+          OPP_LOG_LEVEL: 'silent',
+          OPP_INVITE_CODE: '',
+          OPP_BLOCK_LIST: '',
+          OPP_UPLOAD_DIR: uploadDir,
+          ...props
+        },
+        timeout: 10000,
+        killSignal: 'SIGKILL'
+      })
+      assert.ok(stdout.includes('APP_CHECK_COMPLETE'), 'The check must finish without exiting the process')
+    } finally {
+      await fs.promises.rm(uploadDir, { recursive: true, force: true })
+    }
+  }
+
+  it('can import makeApp without starting a server or keeping the process alive', async () => {
+    await checkApp(async (makeApp) => {
+      assert.strictEqual(typeof makeApp, 'function')
+    })
+  })
+
+  it('returns an initialized Express app with main and close methods for Supertest', async () => {
+    await checkApp(async (makeApp, request) => {
+      const app = await makeApp(process.env)
+      try {
+        assert.strictEqual(typeof app, 'function')
+        assert.strictEqual(typeof app.use, 'function')
+        assert.strictEqual(typeof app.main, 'function')
+        assert.strictEqual(typeof app.close, 'function')
+        const res = await request(app)
+          .get('/')
+          .set('Accept', 'application/activity+json')
+          .expect(200)
+          .expect('Content-Type', /application\/activity\+json/)
+        assert.strictEqual(res.body.id, 'https://local.example/')
+        assert.strictEqual(res.body.type, 'Service')
+        assert.ok(res.body.publicKey.publicKeyPem)
+      } finally {
+        await app.close()
+      }
+    })
+  })
+
+  it('does not listen on the configured port before main is called', async () => {
+    await checkApp(async (makeApp, request) => {
+      const app = await makeApp(process.env)
+      try {
+        await assert.rejects(async () => {
+          await request(`http://127.0.0.1:${process.env.OPP_PORT}`)
+            .get('/')
+            .timeout(2000)
+        }, { message: /^ECONNREFUSED:/ })
+      } finally {
+        await app.close()
+      }
+    })
+  })
+
+  it('main starts the HTTP listener for a configured origin and close stops it', async () => {
+    await checkApp(async (makeApp, request) => {
+      const app = await makeApp(process.env)
+      const url = `http://127.0.0.1:${process.env.OPP_PORT}`
+      try {
+        await app.main()
+        const res = await request(url)
+          .get('/')
+          .set('Accept', 'application/activity+json')
+          .expect(200)
+        assert.strictEqual(res.body.id, 'https://local.example/')
+      } finally {
+        await app.close()
+      }
+      await assert.rejects(async () => {
+        await request(url).get('/').timeout(2000)
+      }, { message: /^ECONNREFUSED:/ })
+    })
+  })
+
+  it('main starts the HTTPS listener when no origin is configured and close stops it', async () => {
+    await checkApp(async (makeApp, request) => {
+      const app = await makeApp(process.env)
+      const url = `https://127.0.0.1:${process.env.OPP_PORT}`
+      try {
+        await app.main()
+        const res = await request(url)
+          .get('/')
+          .set('Accept', 'application/activity+json')
+          .expect(200)
+        assert.strictEqual(res.body.id, `https://localhost:${process.env.OPP_PORT}/`)
+      } finally {
+        await app.close()
+      }
+      await assert.rejects(async () => {
+        await request(url).get('/').timeout(2000)
+      }, { message: /^ECONNREFUSED:/ })
+    }, { OPP_ORIGIN: '' })
   })
 })
