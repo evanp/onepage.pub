@@ -46,6 +46,7 @@
   },
   "devDependencies": {
     "@evanp/activitypub-nock": "^2.1.1",
+    "activitypub-webfinger": "^0.5.1",
     "nock": "^15.0.7",
     "standard": "^17.1.2"
   },

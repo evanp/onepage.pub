@@ -9,6 +9,7 @@ import fs from 'node:fs'
 import { promisify } from 'node:util'
 import supertest from 'supertest'
 import nock from 'nock'
+import { actorIdOf } from 'activitypub-webfinger'
 import {
   nockSetup,
   nockFormat,
@@ -51,6 +52,21 @@ const SOFTWARE_ID = 'F3457B50-719D-45FE-8B8E-C64FE7E6B4E8'
 const SOFTWARE_VERSION = '1.2.3'
 
 const delay = (t) => new Promise((resolve) => setTimeout(resolve, t))
+
+const makeSupertestFetch = (client, origin) => async (input, init) => {
+  const req = new Request(input, init)
+  const url = new URL(req.url)
+  assert.strictEqual(url.origin, origin)
+  assert.strictEqual(req.method, 'GET')
+  const res = await client.get(url.pathname + url.search)
+    .set(Object.fromEntries(req.headers))
+    .set('Host', url.host)
+    .redirects(0)
+  return new Response(res.text, {
+    status: res.status,
+    headers: res.headers
+  })
+}
 
 const startServer = (port = MAIN_PORT, props = {}) => {
   return new Promise((resolve, reject) => {
@@ -109,12 +125,12 @@ const registerUser = (() => {
 })()
 
 const userToActor = async (username, port = MAIN_PORT) => {
-  const res = await fetch(
-    `https://localhost:${port}/.well-known/webfinger?resource=acct:${username}@localhost:${port}`
-  )
-  const obj = await res.json()
-  const actorId = obj.links[0].href
+  const actorId = await actorIdOf(`${username}@localhost`, {
+    fetch: makeSupertestFetch(supertest(`https://localhost:${port}`), 'https://localhost')
+  })
+  assert.strictEqual(typeof actorId, 'string', `Could not discover actor for ${username}`)
   const actorRes = await fetch(actorId)
+  assert.strictEqual(actorRes.status, 200)
   return await actorRes.json()
 }
 
@@ -332,11 +348,10 @@ describe('Local API', () => {
   })()
 
   const userToActor = async (username) => {
-    const res = await request.get('/.well-known/webfinger')
-      .set('Host', LOCAL_HOST)
-      .query({ resource: `acct:${username}@${new URL(LOCAL_ORIGIN).host}` })
-      .expect(200)
-    const actorId = res.body.links[0].href
+    const actorId = await actorIdOf(`${username}@${LOCAL_HOST}`, {
+      fetch: makeSupertestFetch(request, LOCAL_ORIGIN)
+    })
+    assert.strictEqual(typeof actorId, 'string', `Could not discover actor for ${username}`)
     const actorRes = await request.get(localPath(actorId))
       .set('Accept', AS2)
       .expect(200)
@@ -6758,11 +6773,11 @@ describe('Local API', () => {
           .send({ username, password, confirmation: password })
           .expect(200)
         token = registration.text.match(/<span class="token">(.*?)<\/span>/)[1]
-        const webfinger = await fixture.request.get('/.well-known/webfinger')
-          .set('Host', LOCAL_HOST)
-          .query({ resource: `acct:${username}@${LOCAL_HOST}` })
-          .expect(200)
-        const profile = await fixture.request.get(new URL(webfinger.body.links[0].href).pathname)
+        const actorId = await actorIdOf(`${username}@${LOCAL_HOST}`, {
+          fetch: makeSupertestFetch(fixture.request, LOCAL_ORIGIN)
+        })
+        assert.strictEqual(typeof actorId, 'string', `Could not discover actor for ${username}`)
+        const profile = await fixture.request.get(localPath(actorId))
           .set('Accept', AS2)
           .expect(200)
         actor = profile.body
