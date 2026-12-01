@@ -5090,6 +5090,264 @@ describe('Local API', () => {
       })
     })
 
+    describe('Link types', () => {
+      const username = 'linktypespeer'
+      let actor1
+      let token1
+      let actor2
+      let actor3
+      let nextObject = 0
+
+      before(async () => {
+        [actor1, token1] = await registerActor();
+        [actor3] = await registerActor()
+        actor2 = await makePeerActor(username)
+      })
+
+      function testType (desc, src, testFn) {
+        const num = ++nextObject
+        let activity
+        let object
+        const makeRemoteObject = (id) => ({
+          '@context': AS2_CONTEXT,
+          ...structuredClone(typeof src === 'function' ? src() : src),
+          id,
+          attributedTo: actor2.id,
+          to: [PUBLIC]
+        })
+
+        it('can create ' + desc, async () => {
+          activity = await doActivity(actor1, token1, {
+            type: 'Create',
+            to: [PUBLIC, actor2.id],
+            object: typeof src === 'function' ? src() : src
+          })
+          object = activity.object
+          testFn(object)
+        })
+
+        it('can retrieve ' + desc, async () => {
+          const fetched = await getObject(object.id, token1)
+          testFn(fetched)
+        })
+
+        it('can retrieve from the outbox ' + desc, async () => {
+          await settle()
+          const outbox = await getObject(actor1.outbox, token1)
+          const outboxPage = await getObject(idOf(outbox.first), token1)
+          const foundActivity = outboxPage.orderedItems.find(item => item.id === activity.id)
+          assert.ok(foundActivity)
+          testFn(foundActivity.object)
+        })
+
+        it('can deliver to a mocked remote inbox ' + desc, async () => {
+          await settle()
+          const body = getBody(actor2.inbox)
+          assert.ok(body)
+          const delivered = JSON.parse(body)
+          assert.strictEqual(delivered.id, activity.id)
+          assert.strictEqual(delivered.type, 'Create')
+          assert.strictEqual(idOf(delivered.actor), actor1.id)
+          assert.strictEqual(idOf(delivered.object), object.id)
+          assert.ok([].concat(delivered.to).some(item => idOf(item) === actor2.id))
+          testFn(delivered.object)
+        })
+
+        it('can retrieve from the inbox after a signed remote Create ' + desc, async () => {
+          const activityPath = `/link-types/activities/${num}`
+          const objectPath = `/link-types/objects/${num}`
+          const remoteObject = makeRemoteObject(`https://${PEER_DOMAIN}${objectPath}`)
+          const incoming = {
+            '@context': AS2_CONTEXT,
+            id: `https://${PEER_DOMAIN}${activityPath}`,
+            type: 'Create',
+            actor: actor2.id,
+            to: [actor1.id],
+            cc: [PUBLIC],
+            object: remoteObject
+          }
+          nock(`https://${PEER_DOMAIN}`)
+            .persist()
+            .get(activityPath)
+            .reply(200, JSON.stringify(incoming), { 'Content-Type': AS2_MEDIA_TYPE })
+            .get(objectPath)
+            .reply(200, JSON.stringify(remoteObject), { 'Content-Type': AS2_MEDIA_TYPE })
+          const res = await deliverPeer(username, actor1.inbox, incoming)
+          assert.strictEqual(res.status, 202, res.text)
+          const inbox = await getObject(actor1.inbox, token1)
+          const page = await getObject(idOf(inbox.first), token1)
+          const foundActivity = page.orderedItems.find(item => item.id === incoming.id)
+          assert.ok(foundActivity)
+          assert.strictEqual(idOf(foundActivity.actor), actor2.id)
+          assert.strictEqual(idOf(foundActivity.object), remoteObject.id)
+          testFn(foundActivity.object)
+        })
+
+        it('can retrieve through the local proxy ' + desc, async () => {
+          const objectPath = `/link-types/proxy/${num}`
+          const remoteObject = makeRemoteObject(`https://${PEER_DOMAIN}${objectPath}`)
+          const mock = nock(`https://${PEER_DOMAIN}`)
+            .get(objectPath)
+            .reply(200, JSON.stringify(remoteObject), { 'Content-Type': AS2_MEDIA_TYPE })
+          assert.strictEqual(mock.isDone(), false)
+          const res = await request.post(localPath(actor1.endpoints.proxyUrl))
+            .type('form')
+            .set('Authorization', `Bearer ${token1}`)
+            .send({ id: remoteObject.id })
+            .expect(200)
+          assert.ok(mock.isDone())
+          assert.strictEqual(res.body.id, remoteObject.id)
+          testFn(res.body)
+        })
+      }
+
+      testType('image with Link as url',
+        {
+          type: 'Image',
+          name: 'My image',
+          url: {
+            type: 'Link',
+            mediaType: 'image/png',
+            href: 'https://example.com/images/mypicture.png'
+          }
+        },
+        (object) => {
+          assert.equal(typeof object.url, 'object')
+          assert.equal(object.url.type, 'Link')
+          assert.equal(object.url.mediaType, 'image/png')
+          assert.equal(object.url.href, 'https://example.com/images/mypicture.png')
+        }
+      )
+
+      testType('image with array of Link as url',
+        {
+          type: 'Image',
+          name: 'My image',
+          url: [{
+            type: 'Link',
+            mediaType: 'image/webp',
+            href: 'https://example.com/images/mypicture.webp'
+          },
+          {
+            type: 'Link',
+            mediaType: 'image/jpeg',
+            href: 'https://example.com/images/mypicture.jpeg'
+          }]
+        },
+        (object) => {
+          assert.ok(Array.isArray(object.url))
+          assert.strictEqual(object.url.length, 2)
+          assert.equal(typeof object.url[0], 'object')
+          assert.equal(object.url[0].type, 'Link')
+          assert.equal(object.url[0].mediaType, 'image/webp')
+          assert.equal(object.url[0].href, 'https://example.com/images/mypicture.webp')
+          assert.equal(typeof object.url[1], 'object')
+          assert.equal(object.url[1].type, 'Link')
+          assert.equal(object.url[1].mediaType, 'image/jpeg')
+          assert.equal(object.url[1].href, 'https://example.com/images/mypicture.jpeg')
+        })
+
+      testType('note with Hashtag as tag',
+        {
+          type: 'Note',
+          content: 'Hello, world! <a href="https://example.com/tag/greeting">#greeting</a>',
+          tag: {
+            type: 'Hashtag',
+            name: '#greeting',
+            href: 'https://example.com/tag/greeting'
+          }
+        },
+        (object) => {
+          assert.equal(typeof object.tag, 'object')
+          assert.equal(object.tag.type, 'Hashtag')
+          assert.equal(object.tag.name, '#greeting')
+          assert.equal(object.tag.href, 'https://example.com/tag/greeting')
+        }
+      )
+
+      testType('note with array of Hashtag as tag',
+        {
+          type: 'Note',
+          content: 'Hello, world! <a href="https://example.com/tag/greeting">#greeting</a> <a href="https://example.com/tag/global">#global</a>',
+          tag: [
+            {
+              type: 'Hashtag',
+              name: '#greeting',
+              href: 'https://example.com/tag/greeting'
+            },
+            {
+              type: 'Hashtag',
+              name: '#global',
+              href: 'https://example.com/tag/global'
+            }
+          ]
+        },
+        (object) => {
+          assert.ok(Array.isArray(object.tag))
+          assert.strictEqual(object.tag.length, 2)
+          assert.equal(typeof object.tag[0], 'object')
+          assert.equal(object.tag[0].type, 'Hashtag')
+          assert.equal(object.tag[0].name, '#greeting')
+          assert.equal(object.tag[0].href, 'https://example.com/tag/greeting')
+          assert.equal(typeof object.tag[1], 'object')
+          assert.equal(object.tag[1].type, 'Hashtag')
+          assert.equal(object.tag[1].name, '#global')
+          assert.equal(object.tag[1].href, 'https://example.com/tag/global')
+        })
+
+      testType('note with Mention as tag',
+        () => {
+          return {
+            type: 'Note',
+            content: `Hello, <a href="${actor2.id}">${actor2.preferredUsername}</a>`,
+            tag: {
+              type: 'Mention',
+              name: actor2.preferredUsername,
+              href: actor2.id
+            }
+          }
+        },
+        (object) => {
+          assert.equal(typeof object.tag, 'object')
+          assert.equal(object.tag.type, 'Mention')
+          assert.equal(object.tag.name, actor2.preferredUsername)
+          assert.equal(object.tag.href, actor2.id)
+        }
+      )
+
+      testType('note with array of Mention as tag',
+        () => {
+          return {
+            type: 'Note',
+            content: `Hello, <a href="${actor2.id}>${actor2.preferredUsername}</a>` + ` and <a href="${actor3.id}>${actor3.preferredUsername}</a>`,
+            tag: [
+              {
+                type: 'Mention',
+                name: actor2.preferredUsername,
+                href: actor2.id
+              },
+              {
+                type: 'Mention',
+                name: actor3.preferredUsername,
+                href: actor3.id
+              }
+            ]
+          }
+        },
+        (object) => {
+          assert.ok(Array.isArray(object.tag))
+          assert.strictEqual(object.tag.length, 2)
+          assert.equal(typeof object.tag[0], 'object')
+          assert.equal(object.tag[0].type, 'Mention')
+          assert.equal(object.tag[0].name, actor2.preferredUsername)
+          assert.equal(object.tag[0].href, actor2.id)
+          assert.equal(typeof object.tag[1], 'object')
+          assert.equal(object.tag[1].type, 'Mention')
+          assert.equal(object.tag[1].name, actor3.preferredUsername)
+          assert.equal(object.tag[1].href, actor3.id)
+        })
+    })
+
     describe('Like uncached object', () => {
       const username = 'uncachedlikepeer'
       let actor
@@ -6962,220 +7220,6 @@ describe('onepage.pub', () => {
       assert.strictEqual(auth.error, 'invalid_token')
       assert.ok(auth.error_description)
     })
-  })
-
-  describe('Link types', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let actor3 = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT);
-      [actor3] = await registerActor()
-      await settle(MAIN_PORT)
-      await settle(REMOTE_PORT)
-      const follow = await doActivity(actor2, token2, {
-        type: 'Follow',
-        to: actor1.id,
-        cc: PUBLIC,
-        object: actor1.id
-      })
-      await settle(MAIN_PORT)
-      await settle(REMOTE_PORT)
-      await doActivity(actor1, token1, {
-        type: 'Accept',
-        to: actor2.id,
-        cc: PUBLIC,
-        object: follow.id
-      })
-      await settle(MAIN_PORT)
-      await settle(REMOTE_PORT)
-    })
-
-    async function testType (desc, src, testFn) {
-      let activity
-      let object
-      it('can create ' + desc, async () => {
-        activity = await doActivity(actor1, token1, {
-          type: 'Create',
-          to: PUBLIC,
-          object: (typeof src === 'function') ? src() : src
-        })
-        object = activity.object
-        testFn(object)
-      })
-      it('can retrieve ' + desc, async () => {
-        const fetched = await getObject(object.id, token1)
-        testFn(fetched)
-      })
-      it('can retrieve from the outbox ' + desc, async () => {
-        await settle(MAIN_PORT)
-        const outbox = await getObject(actor1.outbox, token1)
-        const outboxPage = await getObject(outbox.first.id, token1)
-        const foundActivity = outboxPage.orderedItems.find(item => item.id === activity.id)
-        const found = foundActivity.object
-        testFn(found)
-      })
-      it('can retrieve from the remote inbox ' + desc, async () => {
-        await settle(REMOTE_PORT)
-        const inbox = await getObject(actor2.inbox, token2)
-        const inboxPage = await getObject(inbox.first.id, token2)
-        const foundActivity = inboxPage.orderedItems.find(
-          item => item.id === activity.id
-        )
-        const found = foundActivity.object
-        testFn(found)
-      })
-      it('can retrieve from the remote proxy ' + desc, async () => {
-        await settle(REMOTE_PORT)
-        const proxied = await getProxy(object.id, actor2, token2)
-        testFn(proxied)
-      })
-    }
-
-    testType('image with Link as url',
-      {
-        type: 'Image',
-        name: 'My image',
-        url: {
-          type: 'Link',
-          mediaType: 'image/png',
-          href: 'https://example.com/images/mypicture.png'
-        }
-      },
-      (object) => {
-        assert.equal(typeof object.url, 'object')
-        assert.equal(object.url.type, 'Link')
-        assert.equal(object.url.mediaType, 'image/png')
-        assert.equal(object.url.href, 'https://example.com/images/mypicture.png')
-      }
-    )
-    testType('image with array of Link as url',
-      {
-        type: 'Image',
-        name: 'My image',
-        url: [{
-          type: 'Link',
-          mediaType: 'image/webp',
-          href: 'https://example.com/images/mypicture.webp'
-        },
-        {
-          type: 'Link',
-          mediaType: 'image/jpeg',
-          href: 'https://example.com/images/mypicture.jpeg'
-        }]
-      },
-      (object) => {
-        assert.ok(Array.isArray(object.url))
-        assert.strictEqual(object.url.length, 2)
-        assert.equal(typeof object.url[0], 'object')
-        assert.equal(object.url[0].type, 'Link')
-        assert.equal(object.url[0].mediaType, 'image/webp')
-        assert.equal(object.url[0].href, 'https://example.com/images/mypicture.webp')
-        assert.equal(typeof object.url[1], 'object')
-        assert.equal(object.url[1].type, 'Link')
-        assert.equal(object.url[1].mediaType, 'image/jpeg')
-        assert.equal(object.url[1].href, 'https://example.com/images/mypicture.jpeg')
-      })
-
-    testType('note with Hashtag as tag',
-      {
-        type: 'Note',
-        content: 'Hello, world! <a href="https://example.com/tag/greeting">#greeting</a>',
-        tag: {
-          type: 'Hashtag',
-          name: '#greeting',
-          href: 'https://example.com/tag/greeting'
-        }
-      },
-      (object) => {
-        assert.equal(typeof object.tag, 'object')
-        assert.equal(object.tag.type, 'Hashtag')
-        assert.equal(object.tag.name, '#greeting')
-        assert.equal(object.tag.href, 'https://example.com/tag/greeting')
-      }
-    )
-    testType('note with array of Hashtag as tag',
-      {
-        type: 'Note',
-        content: 'Hello, world! <a href="https://example.com/tag/greeting">#greeting</a> <a href="https://example.com/tag/global">#global</a>',
-        tag: [
-          {
-            type: 'Hashtag',
-            name: '#greeting',
-            href: 'https://example.com/tag/greeting'
-          },
-          {
-            type: 'Hashtag',
-            name: '#global',
-            href: 'https://example.com/tag/global'
-          }
-        ]
-      },
-      (object) => {
-        assert.ok(Array.isArray(object.tag))
-        assert.strictEqual(object.tag.length, 2)
-        assert.equal(typeof object.tag[0], 'object')
-        assert.equal(object.tag[0].type, 'Hashtag')
-        assert.equal(object.tag[0].name, '#greeting')
-        assert.equal(object.tag[0].href, 'https://example.com/tag/greeting')
-        assert.equal(typeof object.tag[1], 'object')
-        assert.equal(object.tag[1].type, 'Hashtag')
-        assert.equal(object.tag[1].name, '#global')
-        assert.equal(object.tag[1].href, 'https://example.com/tag/global')
-      })
-    testType('note with Mention as tag',
-      () => {
-        return {
-          type: 'Note',
-          content: `Hello, <a href="${actor2.id}">${actor2.preferredUsername}</a>`,
-          tag: {
-            type: 'Mention',
-            name: actor2.preferredUsername,
-            href: actor2.id
-          }
-        }
-      },
-      (object) => {
-        assert.equal(typeof object.tag, 'object')
-        assert.equal(object.tag.type, 'Mention')
-        assert.equal(object.tag.name, actor2.preferredUsername)
-        assert.equal(object.tag.href, actor2.id)
-      }
-    )
-    testType('note with array of Mention as tag',
-      () => {
-        return {
-          type: 'Note',
-          content: `Hello, <a href="${actor2.id}>${actor2.preferredUsername}</a>` + ` and <a href="${actor3.id}>${actor3.preferredUsername}</a>`,
-          tag: [
-            {
-              type: 'Mention',
-              name: actor2.preferredUsername,
-              href: actor2.id
-            },
-            {
-              type: 'Mention',
-              name: actor3.preferredUsername,
-              href: actor3.id
-            }
-          ]
-        }
-      },
-      (object) => {
-        assert.ok(Array.isArray(object.tag))
-        assert.strictEqual(object.tag.length, 2)
-        assert.equal(typeof object.tag[0], 'object')
-        assert.equal(object.tag[0].type, 'Mention')
-        assert.equal(object.tag[0].name, actor2.preferredUsername)
-        assert.equal(object.tag[0].href, actor2.id)
-        assert.equal(typeof object.tag[1], 'object')
-        assert.equal(object.tag[1].type, 'Mention')
-        assert.equal(object.tag[1].name, actor3.preferredUsername)
-        assert.equal(object.tag[1].href, actor3.id)
-      })
   })
 })
 

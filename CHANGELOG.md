@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Replace two-server uncached Like tests with mocked remote fetches and signed deliveries, explicitly checking that the uncached Note is fetched.
 - Run Server-Timing tests with Supertest and mocked remotes, validating numeric metrics and HTTP counts for remote fetches and cache hits.
 - Run 17 OAuth tests and five collection tests with Supertest and mocked remotes, replacing three HTTPS peer fixtures with nock.
+- Run Link types tests with Supertest and mocked remotes, separately checking outgoing deliveries, signed incoming activities, and proxy fetches.
 
 ## [0.20.2] - 2026-10-21
 
