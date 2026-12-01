@@ -1390,7 +1390,7 @@ export async function makeApp (env = {}) {
         }
       }
       // anyone can read if it's public
-      if (addresseeIds.includes(PUBLIC)) {
+      if (addresseeIds.some(isPublic)) {
         return true
       }
       // otherwise, unauthenticated can't read

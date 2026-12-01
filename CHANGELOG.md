@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Recognize compact Public identifiers when checking read access to remote objects.
+
 ### Added
 
 - Export makeApp() with explicit startup and cleanup methods so tests can use the Express app directly.
@@ -20,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Use built-in activitypub-nock fixtures for 26 federation tests, replacing seven custom HTTPS peer stubs.
 - Replace OAuth client metadata HTTPS test servers with nock fixtures, running the app under test in-process.
 - Run four application lifecycle tests in-process, preserving subprocess isolation for the import-and-exit check.
+- Replace two-server uncached Like tests with mocked remote fetches and signed deliveries, explicitly checking that the uncached Note is fetched.
 
 ## [0.20.2] - 2026-10-21
 

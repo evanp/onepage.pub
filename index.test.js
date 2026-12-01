@@ -4369,6 +4369,61 @@ describe('Local API', () => {
       })
     })
 
+    describe('Like uncached object', () => {
+      const username = 'uncachedlikepeer'
+      let actor
+      let token
+      let remoteActor
+
+      before(async () => {
+        [actor, token] = await registerActor()
+        remoteActor = await makePeerActor(username)
+      })
+
+      it('fetches an uncached remote note, adds it to liked, and delivers the Like', async () => {
+        const noteId = nockFormat({ username, type: 'Note', num: 1, domain: PEER_DOMAIN })
+        assert.strictEqual(getRequestHeaders(noteId), undefined)
+        const like = await doActivity(actor, token, {
+          to: [remoteActor.id],
+          cc: [PUBLIC],
+          type: 'Like',
+          object: noteId
+        })
+        assert.ok(getRequestHeaders(noteId))
+        assert.ok(await isInStream(actor.liked, noteId, token))
+        await settle()
+        const body = getBody(remoteActor.inbox)
+        assert.ok(body)
+        const delivered = JSON.parse(body)
+        assert.strictEqual(delivered.id, like.id)
+        assert.strictEqual(delivered.type, 'Like')
+        assert.strictEqual(idOf(delivered.actor), actor.id)
+        assert.strictEqual(idOf(delivered.object), noteId)
+      })
+
+      it('adds a signed remote Like to the local note likes collection', async () => {
+        const create = await doActivity(actor, token, {
+          to: [PUBLIC],
+          type: 'Create',
+          object: {
+            type: 'Note',
+            contentMap: { en: 'Hello, World!' }
+          }
+        })
+        await settle()
+        const like = {
+          id: nockFormat({ username, type: 'Like', num: 1, domain: PEER_DOMAIN }),
+          type: 'Like',
+          to: [actor.id],
+          cc: [PUBLIC],
+          object: create.object.id
+        }
+        const res = await deliverPeer(username, actor.inbox, like)
+        assert.strictEqual(res.status, 202, res.text)
+        assert.ok(await isInStream(create.object.likes, like, token))
+      })
+    })
+
     describe('HTTP Signature with fragment in ID', () => {
       const username = 'signaturepeer'
       let actor
@@ -6550,44 +6605,6 @@ describe('onepage.pub', () => {
       )
       assert(body5.includes('Authorize'))
       assert(body5.includes(CLIENT_ID))
-    })
-  })
-
-  describe('Like uncached object', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let note = null
-    let like = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-      const create = await doActivity(actor1, token1, {
-        to: [PUBLIC],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, World!'
-          }
-        }
-      })
-      note = create.object
-      await settle(MAIN_PORT)
-      like = await doActivity(actor2, token2, {
-        to: [actor1.id],
-        cc: [PUBLIC],
-        type: 'Like',
-        object: note.id
-      })
-      await settle(REMOTE_PORT)
-    })
-    it('note is in liked collection', async () => {
-      assert.ok(await isInStream(actor2.liked, note, token2))
-    })
-    it('activity is in likes collection', async () => {
-      assert.ok(await isInStream(note.likes, like, token1))
     })
   })
 
