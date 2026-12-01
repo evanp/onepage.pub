@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Run single-server API tests with makeApp() and Supertest instead of separate server processes.
 - Use built-in activitypub-nock fixtures for 26 federation tests, replacing seven custom HTTPS peer stubs.
 - Replace OAuth client metadata HTTPS test servers with nock fixtures, running the app under test in-process.
+- Run four application lifecycle tests in-process, preserving subprocess isolation for the import-and-exit check.
 
 ## [0.20.2] - 2026-10-21
 
