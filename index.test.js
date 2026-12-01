@@ -29,19 +29,17 @@ import {
 import { makeApp } from './index.js'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
+import { once } from 'node:events'
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = 0
 
 const MAIN_PORT = 50941 // V
 const REMOTE_PORT = 51996 // Cr
-const CLIENT_PORT = 54938 // Mn
-const THIRD_PORT = 55845 // Fe
-const FOURTH_PORT = 58933 // Co
 const FIFTH_PORT = 58693 // Ni
 const BAD_PORT = 63546 // Cu
 
-const CLIENT_ID = `https://localhost:${CLIENT_PORT}/client`
-const REDIRECT_URI = `https://localhost:${CLIENT_PORT}/oauth/callback`
+const CLIENT_ID = 'https://client.example/client'
+const REDIRECT_URI = 'https://client.example/oauth/callback'
 const AS2 =
   'application/ld+json; profile="https://www.w3.org/ns/activitystreams"'
 const AS2_CONTEXT = 'https://www.w3.org/ns/activitystreams'
@@ -85,36 +83,6 @@ const defaultClient = {
   nameMap: {
     en: 'Test scripts for onepage.pub'
   }
-}
-
-const startClientServer = (
-  port = CLIENT_PORT,
-  client = JSON.stringify(defaultClient),
-  contentType = AS2
-) => {
-  return new Promise((resolve, reject) => {
-    const options = {
-      key: fs.readFileSync('localhost.key'),
-      cert: fs.readFileSync('localhost.crt')
-    }
-    const server = https.createServer(options, (req, res) => {
-      if (req.url.startsWith('/client')) {
-        res.writeHead(200, {
-          'Content-Type': contentType
-        })
-        res.end(client)
-      } else {
-        res.writeHead(404)
-        res.end()
-      }
-    })
-
-    server.on('error', reject)
-
-    server.listen(port, 'localhost', () => {
-      resolve(server)
-    })
-  })
 }
 
 const registerUser = (() => {
@@ -5059,20 +5027,46 @@ describe('Local API', () => {
 })
 
 describe('onepage.pub', () => {
-  let child = null
+  let fixture = null
+  let server = null
   let remote = null
-  let client = null
 
   before(async () => {
-    child = await startServer(MAIN_PORT)
+    fixture = await makeLocalApp({
+      OPP_ORIGIN: `https://localhost:${MAIN_PORT}`,
+      OPP_HOSTNAME: 'localhost',
+      OPP_PORT: MAIN_PORT
+    })
+    server = https.createServer({
+      key: fs.readFileSync('localhost.key'),
+      cert: fs.readFileSync('localhost.crt')
+    }, fixture.app)
+    server.listen(MAIN_PORT)
+    await once(server, 'listening')
     remote = await startServer(REMOTE_PORT)
-    client = await startClientServer(CLIENT_PORT)
+    nock('https://client.example')
+      .persist()
+      .get('/client')
+      .reply(200, JSON.stringify(defaultClient), { 'Content-Type': AS2 })
   })
 
-  after(() => {
-    child.kill('SIGTERM')
-    remote.kill('SIGTERM')
-    client.close()
+  after(async () => {
+    try {
+      if (server) await settle(MAIN_PORT)
+      if (remote) {
+        await settle(REMOTE_PORT)
+        remote.kill('SIGTERM')
+        await once(remote, 'exit')
+      }
+      if (server) {
+        await new Promise((resolve, reject) => {
+          server.close(err => err ? reject(err) : resolve())
+        })
+      }
+      if (fixture) await fixture.close()
+    } finally {
+      nock.cleanAll()
+    }
   })
 
   describe('Remote Follow Activity', () => {
@@ -6373,8 +6367,8 @@ describe('onepage.pub', () => {
     const codeVerifier = base64URLEncode(crypto.randomBytes(32))
     const hash = crypto.createHash('sha256').update(codeVerifier).digest()
     const codeChallenge = base64URLEncode(hash)
-    let nonAS2Server = null
-    let mismatchUriServer = null
+    const nonAS2ClientId = 'https://non-as2-client.example/client'
+    const mismatchUriClientId = 'https://mismatched-client.example/client'
 
     before(async () => {
       [actor, , cookie] = await registerActor()
@@ -6383,23 +6377,23 @@ describe('onepage.pub', () => {
         'name: foo\n' +
         'type: bar\n' +
         'redirectURI: https://notimportant.example/callback'
-      nonAS2Server = await startClientServer(
-        THIRD_PORT,
-        nonAS2Client,
-        'application/yaml'
-      )
+      nock('https://non-as2-client.example')
+        .persist()
+        .get('/client')
+        .reply(200, nonAS2Client, { 'Content-Type': 'application/yaml' })
       const mismatchUriClient = {
         ...defaultClient,
+        id: mismatchUriClientId,
         redirectURI: 'https://mismatch.example/callback'
       }
-      mismatchUriServer = await startClientServer(
-        FOURTH_PORT,
-        JSON.stringify(mismatchUriClient)
-      )
-    })
-    after(async () => {
-      nonAS2Server.close()
-      mismatchUriServer.close()
+      nock('https://mismatched-client.example')
+        .persist()
+        .get('/client')
+        .reply(200, JSON.stringify(mismatchUriClient), { 'Content-Type': AS2 })
+      nock('https://dne.example')
+        .persist()
+        .get('/client')
+        .reply(404)
     })
     it('refuses client ID that is not an HTTPS URL', async () => {
       const responseType = 'code'
@@ -6441,7 +6435,7 @@ describe('onepage.pub', () => {
     it('refuses client ID that does not return an AS2 object', async () => {
       const qs = querystring.stringify({
         response_type: responseType,
-        client_id: `https://localhost:${THIRD_PORT}/client`,
+        client_id: nonAS2ClientId,
         redirect_uri: REDIRECT_URI,
         scope,
         state,
@@ -6457,12 +6451,12 @@ describe('onepage.pub', () => {
       )
     })
     it('refuses client ID that does not have a matching redirectURI', async () => {
-      const res0 = await fetch(`https://localhost:${FOURTH_PORT}/client`)
+      const res0 = await fetch(mismatchUriClientId)
       const json0 = await res0.json()
       assert.notEqual(json0.redirectURI, REDIRECT_URI)
       const qs = querystring.stringify({
         response_type: responseType,
-        client_id: `https://localhost:${FOURTH_PORT}/client`,
+        client_id: mismatchUriClientId,
         redirect_uri: REDIRECT_URI,
         scope,
         state,
@@ -6911,9 +6905,8 @@ describe('onepage.pub', () => {
   describe('OAuth Client ID Metadata Document (CIMD)', async () => {
     let disco = null
     let cookie = null
-    let cimdServer = null
-    const CIMD_ID = `https://localhost:${THIRD_PORT}/client`
-    const CIMD_REDIRECT_URI = `https://localhost:${THIRD_PORT}/oauth/callback`
+    const CIMD_ID = 'https://cimd-client.example/client'
+    const CIMD_REDIRECT_URI = 'https://cimd-client.example/oauth/callback'
     before(async () => {
       [, , cookie] = await registerActor()
       const cimdClient = {
@@ -6923,19 +6916,15 @@ describe('onepage.pub', () => {
         grant_types: ['authorization_code', 'refresh_token'],
         response_types: ['code'],
         client_name: 'Test scripts for onepage.pub',
-        client_uri: `https://localhost:${THIRD_PORT}/`,
-        logo_uri: `https://localhost:${THIRD_PORT}/logo.png`,
+        client_uri: 'https://cimd-client.example/',
+        logo_uri: 'https://cimd-client.example/logo.png',
         software_id: SOFTWARE_ID,
         software_version: SOFTWARE_VERSION
       }
-      cimdServer = await startClientServer(
-        THIRD_PORT,
-        JSON.stringify(cimdClient),
-        'application/json'
-      )
-    })
-    after(async () => {
-      cimdServer.close()
+      nock('https://cimd-client.example')
+        .persist()
+        .get('/client')
+        .reply(200, JSON.stringify(cimdClient), { 'Content-Type': 'application/json' })
     })
     it('can get CIMD client ID', async () => {
       const res = await fetch(CIMD_ID)

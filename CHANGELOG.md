@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Update the Node.js engine range to ^22.18.0 || ^24.2.0 || ^26.0.0 || ^27.0.0-0.
 - Run single-server API tests with makeApp() and Supertest instead of separate server processes.
 - Use built-in activitypub-nock fixtures for 26 federation tests, replacing seven custom HTTPS peer stubs.
+- Replace OAuth client metadata HTTPS test servers with nock fixtures, running the app under test in-process.
 
 ## [0.20.2] - 2026-10-21
 
