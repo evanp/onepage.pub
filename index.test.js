@@ -13,6 +13,7 @@ import {
   nockSetup,
   nockFormat,
   addFollower,
+  addToCollection,
   makeActor,
   makeObject,
   nockSignature,
@@ -5182,6 +5183,16 @@ describe('Local API', () => {
       return JSON.parse(await object.write({ useOriginalContext: true }))
     }
 
+    const makePeerTransitive = async (username, type, num, object) => {
+      const objectId = idOf(object)
+      const id = nockFormat({ username, type, num, obj: objectId, domain: PEER_DOMAIN })
+      const res = await fetch(id)
+      assert.strictEqual(res.status, 200)
+      const activity = await res.json()
+      assert.strictEqual(idOf(activity.object), objectId)
+      return activity
+    }
+
     const deliverPeer = async (username, inbox, activity, { fragment = false, domain = PEER_DOMAIN, client = request } = {}) => {
       const body = JSON.stringify({
         '@context': AS2_CONTEXT,
@@ -5262,6 +5273,577 @@ describe('Local API', () => {
         const inbox = await getObject(actor1.inbox, token1)
         const inboxPage = await getObject(inbox.first.id, token1)
         assert(inboxPage.orderedItems.some(act => act.id === obj.id))
+      })
+    })
+
+    const assertFollowPeerDelivery = (inbox, activity, actor, object) => {
+      const body = getBody(inbox)
+      assert.ok(body)
+      const delivered = JSON.parse(body)
+      assert.strictEqual(delivered.id, activity.id)
+      assert.strictEqual(delivered.type, activity.type)
+      assert.strictEqual(idOf(delivered.actor), actor.id)
+      assert.strictEqual(idOf(delivered.object), idOf(object))
+      return delivered
+    }
+
+    describe('Remote Follow Activity', () => {
+      const targetUsername = 'followtargetpeer'
+      const followerUsername = 'followrequestpeer'
+      let follower
+      let followerToken
+      let publisher
+      let publisherToken
+      let target
+      let remoteFollower
+      let outgoingFollow
+      let incomingFollow
+
+      before(async () => {
+        [follower, followerToken] = await registerActor();
+        [publisher, publisherToken] = await registerActor()
+        target = await makePeerActor(targetUsername)
+        remoteFollower = await makePeerActor(followerUsername)
+        outgoingFollow = await doActivity(follower, followerToken, {
+          '@context': AS2_CONTEXT,
+          to: target.id,
+          type: 'Follow',
+          object: target.id
+        })
+        await settle()
+        assertFollowPeerDelivery(target.inbox, outgoingFollow, follower, target)
+        incomingFollow = await makePeerTransitive(followerUsername, 'Follow', 1, publisher.id)
+        const res = await deliverPeer(followerUsername, publisher.inbox, incomingFollow)
+        assert.strictEqual(res.status, 202, res.text)
+      })
+
+      it('outgoing Follow appears in local pending following', async () => {
+        assert(await isInStream(follower.pendingFollowing, outgoingFollow, followerToken))
+      })
+
+      it('incoming Follow appears in local pending followers', async () => {
+        assert(await isInStream(publisher.pendingFollowers, incomingFollow, publisherToken))
+      })
+
+      it('incoming Follow does not create an accepted follower', async () => {
+        assert(!(await isInStream(publisher.followers, remoteFollower, publisherToken)))
+      })
+
+      it('outgoing Follow does not create a following relationship', async () => {
+        assert(!(await isInStream(follower.following, target, followerToken)))
+      })
+    })
+
+    describe('Remote Accept Follow Activity', () => {
+      const targetUsername = 'accepttargetpeer'
+      const followerUsername = 'acceptrequestpeer'
+      let follower
+      let followerToken
+      let publisher
+      let publisherToken
+      let target
+      let remoteFollower
+      let outgoingFollow
+      let incomingFollow
+      let outgoingAccept
+
+      before(async () => {
+        [follower, followerToken] = await registerActor();
+        [publisher, publisherToken] = await registerActor()
+        target = await makePeerActor(targetUsername)
+        remoteFollower = await makePeerActor(followerUsername)
+        outgoingFollow = await doActivity(follower, followerToken, {
+          '@context': AS2_CONTEXT,
+          to: target.id,
+          type: 'Follow',
+          object: target.id
+        })
+        await settle()
+        assertFollowPeerDelivery(target.inbox, outgoingFollow, follower, target)
+        assert(await isInStream(follower.pendingFollowing, outgoingFollow, followerToken))
+        assert(!(await isInStream(follower.following, target, followerToken)))
+        const incomingAccept = await makePeerTransitive(targetUsername, 'Accept', 1, outgoingFollow.id)
+        const accepted = await deliverPeer(targetUsername, follower.inbox, incomingAccept)
+        assert.strictEqual(accepted.status, 202, accepted.text)
+
+        incomingFollow = await makePeerTransitive(followerUsername, 'Follow', 1, publisher.id)
+        const followed = await deliverPeer(followerUsername, publisher.inbox, incomingFollow)
+        assert.strictEqual(followed.status, 202, followed.text)
+        assert(await isInStream(publisher.pendingFollowers, incomingFollow, publisherToken))
+        assert(!(await isInStream(publisher.followers, remoteFollower, publisherToken)))
+        outgoingAccept = await doActivity(publisher, publisherToken, {
+          '@context': AS2_CONTEXT,
+          to: remoteFollower.id,
+          type: 'Accept',
+          object: incomingFollow.id
+        })
+        await settle()
+        assertFollowPeerDelivery(remoteFollower.inbox, outgoingAccept, publisher, incomingFollow)
+      })
+
+      it('incoming Accept removes local pending following', async () => {
+        assert(!(await isInStream(follower.pendingFollowing, outgoingFollow, followerToken)))
+      })
+
+      it('outgoing Accept removes local pending followers', async () => {
+        assert(!(await isInStream(publisher.pendingFollowers, incomingFollow, publisherToken)))
+      })
+
+      it('outgoing Accept adds the remote actor to local followers', async () => {
+        assert(await isInStream(publisher.followers, remoteFollower, publisherToken))
+      })
+
+      it('incoming Accept adds the remote actor to local following', async () => {
+        assert(await isInStream(follower.following, target, followerToken))
+      })
+
+      it('accepted remote follower receives followers-only posts', async () => {
+        const before = postInbox[followerUsername] || 0
+        const createNote = await doActivity(publisher, publisherToken, {
+          '@context': AS2_CONTEXT,
+          to: publisher.followers,
+          type: 'Note',
+          contentMap: { en: 'Hello, followers!' }
+        })
+        await settle()
+        assert.strictEqual(postInbox[followerUsername], before + 1)
+        assertFollowPeerDelivery(remoteFollower.inbox, createNote, publisher, createNote.object)
+      })
+
+      it('accepted remote follower receives public posts', async () => {
+        const before = postInbox[followerUsername] || 0
+        const createNote = await doActivity(publisher, publisherToken, {
+          '@context': AS2_CONTEXT,
+          to: PUBLIC,
+          type: 'Note',
+          contentMap: { en: 'Hello, everyone!' }
+        })
+        await settle()
+        assert.strictEqual(postInbox[followerUsername], before + 1)
+        assertFollowPeerDelivery(remoteFollower.inbox, createNote, publisher, createNote.object)
+      })
+    })
+
+    describe('Remote Reject Follow Activity', () => {
+      const targetUsername = 'rejecttargetpeer'
+      const followerUsername = 'rejectrequestpeer'
+      let follower
+      let followerToken
+      let publisher
+      let publisherToken
+      let target
+      let remoteFollower
+      let outgoingFollow
+      let incomingFollow
+      let outgoingReject
+
+      before(async () => {
+        [follower, followerToken] = await registerActor();
+        [publisher, publisherToken] = await registerActor()
+        target = await makePeerActor(targetUsername)
+        remoteFollower = await makePeerActor(followerUsername)
+        outgoingFollow = await doActivity(follower, followerToken, {
+          '@context': AS2_CONTEXT,
+          to: target.id,
+          type: 'Follow',
+          object: target.id
+        })
+        await settle()
+        assertFollowPeerDelivery(target.inbox, outgoingFollow, follower, target)
+        assert(await isInStream(follower.pendingFollowing, outgoingFollow, followerToken))
+        assert(!(await isInStream(follower.following, target, followerToken)))
+        const incomingReject = await makePeerTransitive(targetUsername, 'Reject', 1, outgoingFollow.id)
+        const rejected = await deliverPeer(targetUsername, follower.inbox, incomingReject)
+        assert.strictEqual(rejected.status, 202, rejected.text)
+
+        incomingFollow = await makePeerTransitive(followerUsername, 'Follow', 1, publisher.id)
+        const followed = await deliverPeer(followerUsername, publisher.inbox, incomingFollow)
+        assert.strictEqual(followed.status, 202, followed.text)
+        assert(await isInStream(publisher.pendingFollowers, incomingFollow, publisherToken))
+        assert(!(await isInStream(publisher.followers, remoteFollower, publisherToken)))
+        outgoingReject = await doActivity(publisher, publisherToken, {
+          '@context': AS2_CONTEXT,
+          to: remoteFollower.id,
+          type: 'Reject',
+          object: incomingFollow.id
+        })
+        await settle()
+        assertFollowPeerDelivery(remoteFollower.inbox, outgoingReject, publisher, incomingFollow)
+      })
+
+      it('incoming Reject removes local pending following', async () => {
+        assert(!(await isInStream(follower.pendingFollowing, outgoingFollow, followerToken)))
+      })
+
+      it('outgoing Reject removes local pending followers', async () => {
+        assert(!(await isInStream(publisher.pendingFollowers, incomingFollow, publisherToken)))
+      })
+
+      it('outgoing Reject does not add an accepted follower', async () => {
+        assert(!(await isInStream(publisher.followers, remoteFollower, publisherToken)))
+      })
+
+      it('incoming Reject does not add a following relationship', async () => {
+        assert(!(await isInStream(follower.following, target, followerToken)))
+      })
+
+      it('rejected remote follower does not receive followers-only posts', async () => {
+        const before = postInbox[followerUsername] || 0
+        await doActivity(publisher, publisherToken, {
+          '@context': AS2_CONTEXT,
+          to: publisher.followers,
+          type: 'Note',
+          contentMap: { en: 'Hello, followers!' }
+        })
+        await settle()
+        assert.strictEqual(postInbox[followerUsername], before)
+        assertFollowPeerDelivery(remoteFollower.inbox, outgoingReject, publisher, incomingFollow)
+      })
+
+      it('rejected remote follower does not receive public posts', async () => {
+        const before = postInbox[followerUsername] || 0
+        await doActivity(publisher, publisherToken, {
+          '@context': AS2_CONTEXT,
+          to: PUBLIC,
+          type: 'Note',
+          contentMap: { en: 'Hello, everyone!' }
+        })
+        await settle()
+        assert.strictEqual(postInbox[followerUsername], before)
+        assertFollowPeerDelivery(remoteFollower.inbox, outgoingReject, publisher, incomingFollow)
+      })
+    })
+
+    describe('Remote Undo Follow Activity', () => {
+      const followerUsername = 'acceptedundofollower'
+      const followedUsername = 'acceptedundofollowed'
+      let publisher
+      let publisherToken
+      let subscriber
+      let subscriberToken
+      let remoteFollower
+      let remoteFollowed
+      let incomingFollow
+      let outgoingFollow
+
+      before(async () => {
+        [publisher, publisherToken] = await registerActor();
+        [subscriber, subscriberToken] = await registerActor()
+        remoteFollower = await makePeerActor(followerUsername)
+        remoteFollowed = await makePeerActor(followedUsername)
+
+        incomingFollow = await makePeerTransitive(followerUsername, 'Follow', 1, publisher.id)
+        const followed = await deliverPeer(followerUsername, publisher.inbox, {
+          ...incomingFollow,
+          to: [publisher.id]
+        })
+        assert.strictEqual(followed.status, 202, followed.text)
+        assert(await isInStream(publisher.pendingFollowers, incomingFollow, publisherToken))
+        await doActivity(publisher, publisherToken, {
+          type: 'Accept',
+          to: [remoteFollower.id],
+          object: incomingFollow.id
+        })
+        await settle()
+        assert(await isInStream(publisher.followers, remoteFollower, publisherToken))
+        assert(!(await isInStream(publisher.pendingFollowers, incomingFollow, publisherToken)))
+
+        outgoingFollow = await doActivity(subscriber, subscriberToken, {
+          type: 'Follow',
+          to: [remoteFollowed.id],
+          object: remoteFollowed.id
+        })
+        await settle()
+        assert(await isInStream(subscriber.pendingFollowing, outgoingFollow, subscriberToken))
+        const accept = await makePeerTransitive(followedUsername, 'Accept', 1, outgoingFollow.id)
+        const accepted = await deliverPeer(followedUsername, subscriber.inbox, {
+          ...accept,
+          to: [subscriber.id]
+        })
+        assert.strictEqual(accepted.status, 202, accepted.text)
+        assert(await isInStream(subscriber.following, remoteFollowed, subscriberToken))
+        assert(!(await isInStream(subscriber.pendingFollowing, outgoingFollow, subscriberToken)))
+
+        const outgoingUndo = await doActivity(subscriber, subscriberToken, {
+          type: 'Undo',
+          to: [remoteFollowed.id],
+          cc: [PUBLIC],
+          object: outgoingFollow.id
+        })
+        await settle()
+        const body = getBody(remoteFollowed.inbox)
+        assert.ok(body)
+        const delivered = JSON.parse(body)
+        assert.strictEqual(delivered.id, outgoingUndo.id)
+        assert.strictEqual(delivered.type, 'Undo')
+        assert.strictEqual(idOf(delivered.actor), subscriber.id)
+        assert.strictEqual(idOf(delivered.object), outgoingFollow.id)
+        assert.ok([].concat(delivered.to).some(item => idOf(item) === remoteFollowed.id))
+
+        const incomingUndo = await makePeerTransitive(followerUsername, 'Undo', 1, incomingFollow.id)
+        const undone = await deliverPeer(followerUsername, publisher.inbox, {
+          ...incomingUndo,
+          to: [publisher.id],
+          cc: [PUBLIC]
+        })
+        assert.strictEqual(undone.status, 202, undone.text)
+      })
+
+      it('removes the remote actor from local followers after an incoming Undo', async () => {
+        assert(!(await isInStream(publisher.followers, remoteFollower, publisherToken)))
+      })
+
+      it('removes the remote actor from local following after an outgoing Undo', async () => {
+        assert(!(await isInStream(subscriber.following, remoteFollowed, subscriberToken)))
+      })
+
+      it('leaves no pending follower after undoing the accepted incoming Follow', async () => {
+        assert(!(await isInStream(publisher.pendingFollowers, incomingFollow, publisherToken)))
+      })
+
+      it('leaves no pending following after undoing the accepted outgoing Follow', async () => {
+        assert(!(await isInStream(subscriber.pendingFollowing, outgoingFollow, subscriberToken)))
+      })
+    })
+
+    describe('Remote Undo Pending Follow Activity', () => {
+      const followerUsername = 'pendingundofollower'
+      const followedUsername = 'pendingundofollowed'
+      let publisher
+      let publisherToken
+      let subscriber
+      let subscriberToken
+      let remoteFollower
+      let remoteFollowed
+      let incomingFollow
+      let outgoingFollow
+
+      before(async () => {
+        [publisher, publisherToken] = await registerActor();
+        [subscriber, subscriberToken] = await registerActor()
+        remoteFollower = await makePeerActor(followerUsername)
+        remoteFollowed = await makePeerActor(followedUsername)
+
+        incomingFollow = await makePeerTransitive(followerUsername, 'Follow', 1, publisher.id)
+        const followed = await deliverPeer(followerUsername, publisher.inbox, {
+          ...incomingFollow,
+          to: [publisher.id]
+        })
+        assert.strictEqual(followed.status, 202, followed.text)
+        assert(await isInStream(publisher.pendingFollowers, incomingFollow, publisherToken))
+        assert(!(await isInStream(publisher.followers, remoteFollower, publisherToken)))
+
+        outgoingFollow = await doActivity(subscriber, subscriberToken, {
+          type: 'Follow',
+          to: [remoteFollowed.id],
+          object: remoteFollowed.id
+        })
+        await settle()
+        assert(await isInStream(subscriber.pendingFollowing, outgoingFollow, subscriberToken))
+        assert(!(await isInStream(subscriber.following, remoteFollowed, subscriberToken)))
+
+        const outgoingUndo = await doActivity(subscriber, subscriberToken, {
+          type: 'Undo',
+          to: [remoteFollowed.id],
+          object: outgoingFollow.id
+        })
+        await settle()
+        const body = getBody(remoteFollowed.inbox)
+        assert.ok(body)
+        const delivered = JSON.parse(body)
+        assert.strictEqual(delivered.id, outgoingUndo.id)
+        assert.strictEqual(delivered.type, 'Undo')
+        assert.strictEqual(idOf(delivered.actor), subscriber.id)
+        assert.strictEqual(idOf(delivered.object), outgoingFollow.id)
+        assert.ok([].concat(delivered.to).some(item => idOf(item) === remoteFollowed.id))
+
+        const incomingUndo = await makePeerTransitive(followerUsername, 'Undo', 1, incomingFollow.id)
+        const undone = await deliverPeer(followerUsername, publisher.inbox, {
+          ...incomingUndo,
+          to: [publisher.id]
+        })
+        assert.strictEqual(undone.status, 202, undone.text)
+      })
+
+      it('does not add the remote actor to local followers when undoing a pending Follow', async () => {
+        assert(!(await isInStream(publisher.followers, remoteFollower, publisherToken)))
+      })
+
+      it('does not add the remote actor to local following when undoing a pending Follow', async () => {
+        assert(!(await isInStream(subscriber.following, remoteFollowed, subscriberToken)))
+      })
+
+      it('removes the incoming Follow from local pending followers', async () => {
+        assert(!(await isInStream(publisher.pendingFollowers, incomingFollow, publisherToken)))
+      })
+
+      it('removes the outgoing Follow from local pending following', async () => {
+        assert(!(await isInStream(subscriber.pendingFollowing, outgoingFollow, subscriberToken)))
+      })
+    })
+
+    describe('Remote Create Activity', () => {
+      const username = 'createactivitypeer'
+      let actor
+      let token
+      let remoteActor
+      let remoteNote
+      let createNote
+
+      before(async () => {
+        [actor, token] = await registerActor()
+        remoteActor = await makePeerActor(username)
+        remoteNote = await makePeerObject(username, 'Note', 1)
+        createNote = await makePeerTransitive(username, 'Create', 1, remoteNote.id)
+        const res = await deliverPeer(username, actor.inbox, {
+          ...createNote,
+          to: [actor.id]
+        })
+        assert.strictEqual(res.status, 202, res.text)
+      })
+
+      it("note appears in the actor's inbox", async () => {
+        assert(await isInStream(actor.inbox, createNote, token))
+        const activities = await getMembers(actor.inbox, token)
+        const received = activities.find(item => item.id === createNote.id)
+        assert.strictEqual(idOf(received.object), remoteNote.id)
+      })
+
+      it("reply appears in other's inbox", async () => {
+        const reply = await doActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          type: 'Create',
+          to: [remoteActor.id],
+          cc: [PUBLIC],
+          object: {
+            type: 'Note',
+            contentMap: { en: 'Hello, back!' },
+            inReplyTo: remoteNote.id
+          }
+        })
+        await settle()
+        const body = getBody(remoteActor.inbox)
+        assert.ok(body)
+        const delivered = JSON.parse(body)
+        assert.strictEqual(delivered.id, reply.id)
+        assert.strictEqual(delivered.type, 'Create')
+        assert.strictEqual(idOf(delivered.actor), actor.id)
+        assert.strictEqual(idOf(delivered.object), reply.object.id)
+        assert.strictEqual(idOf(delivered.object.inReplyTo), remoteNote.id)
+        assert.strictEqual(delivered.object.contentMap.en, 'Hello, back!')
+        assert.ok([].concat(delivered.to).some(item => idOf(item) === remoteActor.id))
+      })
+    })
+
+    describe('Remote Like Activity', () => {
+      const username = 'likeactivitypeer'
+      let actor
+      let token
+      let createNote
+      let like
+
+      before(async () => {
+        [actor, token] = await registerActor()
+        await makePeerActor(username)
+        createNote = await doActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          type: 'Create',
+          to: [PUBLIC],
+          object: {
+            type: 'Note',
+            contentMap: { en: 'Hello, world!' }
+          }
+        })
+        await settle()
+        const likes = await getObject(createNote.object.likes.id, token)
+        assert.strictEqual(likes.totalItems, 0)
+        like = await makePeerTransitive(username, 'Like', 1, createNote.object.id)
+        const res = await deliverPeer(username, actor.inbox, {
+          ...like,
+          to: [actor.id],
+          cc: [PUBLIC]
+        })
+        assert.strictEqual(res.status, 202, res.text)
+      })
+
+      it('like is in the likes collection', async () => {
+        assert(await isInStream(createNote.object.likes, like, token))
+      })
+
+      it('likes total count is correct', async () => {
+        const likes = await getObject(createNote.object.likes.id, token)
+        assert.strictEqual(likes.totalItems, 1)
+      })
+    })
+
+    describe('Remote Announce Activity', () => {
+      const username = 'announceactivitypeer'
+      let actor
+      let token
+      let createNote
+      let announce
+
+      before(async () => {
+        [actor, token] = await registerActor()
+        await makePeerActor(username)
+        createNote = await doActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          type: 'Create',
+          to: [PUBLIC],
+          object: {
+            type: 'Note',
+            contentMap: { en: 'Hello, world!' }
+          }
+        })
+        await settle()
+        const shares = await getObject(createNote.object.shares.id, token)
+        assert.strictEqual(shares.totalItems, 0)
+        announce = await makePeerTransitive(username, 'Announce', 1, createNote.object.id)
+        const res = await deliverPeer(username, actor.inbox, {
+          ...announce,
+          to: [actor.id],
+          cc: [PUBLIC]
+        })
+        assert.strictEqual(res.status, 202, res.text)
+      })
+
+      it('share is in the shares collection', async () => {
+        assert(await isInStream(createNote.object.shares, announce, token))
+        const shares = await getObject(createNote.object.shares.id, token)
+        assert.strictEqual(shares.totalItems, 1)
+      })
+    })
+
+    describe('Remote Add Activity', () => {
+      const username = 'addactivitypeer'
+      let actor
+      let token
+      let collectionId
+
+      before(async () => {
+        [actor, token] = await registerActor()
+        await makePeerActor(username)
+        collectionId = nockFormat({ username, type: 'PagedCollection', num: 1, domain: PEER_DOMAIN })
+        const collection = await getProxy(collectionId, actor, token)
+        assert.strictEqual(collection.type, 'Collection')
+        assert.strictEqual(collection.totalItems, 0)
+        const noteId = nockFormat({ username, type: 'Note', num: 1, domain: PEER_DOMAIN })
+        addToCollection(username, 1, noteId, PEER_DOMAIN)
+        const cached = await getProxy(collectionId, actor, token)
+        assert.strictEqual(cached.totalItems, 0)
+        const add = await makePeerTransitive(username, 'Add', 1, noteId)
+        const res = await deliverPeer(username, actor.inbox, {
+          ...add,
+          target: collectionId,
+          to: [actor.id]
+        })
+        assert.strictEqual(res.status, 202, res.text)
+      })
+
+      it('correct count in proxy', async () => {
+        const album = await getProxy(collectionId, actor, token)
+        assert.strictEqual(album.id, collectionId)
+        assert.strictEqual(album.totalItems, 1)
       })
     })
 
@@ -6454,178 +7036,6 @@ describe('onepage.pub', () => {
     }
   })
 
-  describe('Remote Follow Activity', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let follow = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-      follow = await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: actor2.id,
-        type: 'Follow',
-        object: actor2.id
-      })
-      await settle(MAIN_PORT)
-      await settle(REMOTE_PORT)
-    })
-
-    it("appears in the actor's pending following", async () => {
-      assert(await isInStream(actor1.pendingFollowing, follow, token1))
-    })
-
-    it("appears in the other's pending followers", async () => {
-      assert(await isInStream(actor2.pendingFollowers, follow, token2))
-    })
-
-    it("does not put the actor in the other's followers", async () => {
-      assert(!(await isInStream(actor2.followers, actor1, token2)))
-    })
-
-    it("does not put the other in the actor's following", async () => {
-      assert(!(await isInStream(actor1.following, actor2, token1)))
-    })
-  })
-
-  describe('Remote Accept Follow Activity', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let follow = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-      follow = await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: actor2.id,
-        type: 'Follow',
-        object: actor2.id
-      })
-      await settle(MAIN_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: actor1.id,
-        type: 'Accept',
-        object: follow.id
-      })
-      await settle(REMOTE_PORT)
-    })
-
-    it("removes the follow from the actor's pending following", async () => {
-      assert(!(await isInStream(actor1.pendingFollowing, follow, token1)))
-    })
-
-    it("removes the follow from the other's pending followers", async () => {
-      assert(!(await isInStream(actor2.pendingFollowers, follow, token2)))
-    })
-
-    it("puts the actor in the other's followers", async () => {
-      assert(await isInStream(actor2.followers, actor1, token2))
-    })
-
-    it("puts the other in the actor's following", async () => {
-      assert(await isInStream(actor1.following, actor2, token1))
-    })
-
-    it('distributes to the actor when the other posts to followers', async () => {
-      const createNote = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: actor2.followers,
-        type: 'Note',
-        contentMap: {
-          en: 'Hello, world!'
-        }
-      })
-      await settle(REMOTE_PORT)
-      assert(await isInStream(actor1.inbox, createNote, token1))
-    })
-
-    it('distributes to the actor when the other posts to public', async () => {
-      const createNote = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: PUBLIC,
-        type: 'Note',
-        contentMap: {
-          en: 'Hello, world!'
-        }
-      })
-      await settle(REMOTE_PORT)
-      assert(await isInStream(actor1.inbox, createNote, token1))
-    })
-  })
-
-  describe('Remote Reject Follow Activity', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let follow = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-      follow = await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: actor2.id,
-        type: 'Follow',
-        object: actor2.id
-      })
-      await settle(MAIN_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: actor1.id,
-        type: 'Reject',
-        object: follow.id
-      })
-      await settle(REMOTE_PORT)
-    })
-
-    it("does not appear in the actor's pending following", async () => {
-      assert(!(await isInStream(actor1.pendingFollowing, follow, token1)))
-    })
-
-    it("does not appear in the other's pending followers", async () => {
-      assert(!(await isInStream(actor2.pendingFollowers, follow, token2)))
-    })
-
-    it("does not put the actor in the other's followers", async () => {
-      assert(!(await isInStream(actor2.followers, actor1, token2)))
-    })
-
-    it("does not put the other in the actor's following", async () => {
-      assert(!(await isInStream(actor1.following, actor2, token1)))
-    })
-
-    it('does not distribute to the actor when the other posts to followers', async () => {
-      const createNote = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: actor2.followers,
-        type: 'Note',
-        contentMap: {
-          en: 'Hello, world!'
-        }
-      })
-      await settle(REMOTE_PORT)
-      assert(!(await isInStream(actor1.inbox, createNote, token1)))
-    })
-
-    it('does not distribute to the actor when the other posts to public', async () => {
-      const createNote = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: PUBLIC,
-        type: 'Note',
-        contentMap: {
-          en: 'Hello, world!'
-        }
-      })
-      await settle(REMOTE_PORT)
-      assert(!(await isInStream(actor1.inbox, createNote, token1)))
-    })
-  })
-
   describe('Remote Create Activity', () => {
     let actor1 = null
     let token1 = null
@@ -6676,14 +7086,6 @@ describe('onepage.pub', () => {
         }
       })
       await settle(MAIN_PORT)
-    })
-
-    it("note appears in the actor's inbox", async () => {
-      assert(await isInStream(actor1.inbox, createNote, token1))
-    })
-
-    it("reply appears in other's inbox", async () => {
-      assert(await isInStream(actor2.inbox, createReply, token2))
     })
 
     it("reply appears in original note's replies", async () => {
@@ -6833,177 +7235,6 @@ describe('onepage.pub', () => {
     })
   })
 
-  describe('Remote Like Activity', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let createNote = null
-    let like = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-      const follow = await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: actor2.id,
-        type: 'Follow',
-        object: actor2.id
-      })
-      await settle(MAIN_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: actor1.id,
-        type: 'Accept',
-        object: follow.id
-      })
-      await settle(REMOTE_PORT)
-      createNote = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, world!'
-          }
-        }
-      })
-      await settle(REMOTE_PORT)
-      like = await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: [actor2.id, PUBLIC],
-        type: 'Like',
-        object: createNote.object.id
-      })
-      await settle(MAIN_PORT)
-    })
-
-    it('like is in the likes collection', async () => {
-      assert(await isInStream(createNote.object.likes, like, token2))
-    })
-
-    it('likes total count is correct', async () => {
-      const likes = await getObject(createNote.object.likes.id, token2)
-      assert.strictEqual(likes.totalItems, 1)
-    })
-  })
-
-  describe('Remote Announce Activity', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let createNote = null
-    let announce = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-      const follow = await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: actor2.id,
-        type: 'Follow',
-        object: actor2.id
-      })
-      await settle(MAIN_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: actor1.id,
-        type: 'Accept',
-        object: follow.id
-      })
-      await settle(REMOTE_PORT)
-      createNote = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, world!'
-          }
-        }
-      })
-      await settle(REMOTE_PORT)
-      announce = await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: [actor2.id, PUBLIC],
-        type: 'Announce',
-        object: createNote.object.id
-      })
-      await settle(MAIN_PORT)
-    })
-
-    it('share is in the shares collection', async () => {
-      assert(await isInStream(createNote.object.shares, announce, token2))
-    })
-  })
-
-  describe('Remote Add Activity', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let createNote = null
-    let createAlbum = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-      const follow = await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: actor2.id,
-        type: 'Follow',
-        object: actor2.id
-      })
-      await settle(MAIN_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: actor1.id,
-        type: 'Accept',
-        object: follow.id
-      })
-      await settle(REMOTE_PORT)
-      createAlbum = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC],
-        type: 'Create',
-        object: {
-          type: 'Collection',
-          nameMap: {
-            en: 'Greatest greetings'
-          },
-          totalItems: 0,
-          items: []
-        }
-      })
-      await settle(REMOTE_PORT)
-      createNote = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, world!'
-          }
-        }
-      })
-      await settle(REMOTE_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [actor2.id, PUBLIC],
-        type: 'Add',
-        object: createNote.object.id,
-        target: createAlbum.object.id
-      })
-      await settle(REMOTE_PORT)
-    })
-
-    it('correct count in proxy', async () => {
-      const album = await getProxy(createAlbum.object.id, actor1, token1)
-      assert.equal(album.totalItems, 1)
-    })
-  })
-
   describe('Remote Remove Activity', () => {
     let actor1 = null
     let token1 = null
@@ -7075,97 +7306,6 @@ describe('onepage.pub', () => {
     it('correct count in proxy', async () => {
       const album = await getProxy(createAlbum.object.id, actor1, token1)
       assert.equal(album.totalItems, 0)
-    })
-  })
-
-  describe('Remote Undo Follow Activity', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let follow = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-      follow = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [actor1.id],
-        type: 'Follow',
-        object: actor1.id
-      })
-      await settle(REMOTE_PORT)
-      await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: [actor2.id],
-        type: 'Accept',
-        object: follow.id
-      })
-      await settle(MAIN_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC, actor1.id],
-        type: 'Undo',
-        object: follow.id
-      })
-      await settle(REMOTE_PORT)
-    })
-
-    it('actor is no longer in followers', async () => {
-      assert(!(await isInStream(actor1.followers, actor2, token1)))
-    })
-
-    it('other is no longer in following', async () => {
-      assert(!(await isInStream(actor2.following, actor1, token2)))
-    })
-
-    it('actor is not in pending followers', async () => {
-      assert(!(await isInStream(actor1.pendingFollowers, follow, token1)))
-    })
-
-    it('other is not in pending following', async () => {
-      assert(!(await isInStream(actor2.pendingFollowing, follow, token2)))
-    })
-  })
-
-  describe('Remote Undo Pending Follow Activity', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let follow = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-      follow = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [actor1.id],
-        type: 'Follow',
-        object: actor1.id
-      })
-      await settle(REMOTE_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [actor1.id],
-        type: 'Undo',
-        object: follow.id
-      })
-      await settle(REMOTE_PORT)
-    })
-
-    it('actor is not in followers', async () => {
-      assert(!(await isInStream(actor1.followers, actor2, token1)))
-    })
-
-    it('other is not in following', async () => {
-      assert(!(await isInStream(actor2.following, actor1, token2)))
-    })
-
-    it('actor is no longer in pending followers', async () => {
-      assert(!(await isInStream(actor1.pendingFollowers, follow, token1)))
-    })
-
-    it('other is no longer in pending following', async () => {
-      assert(!(await isInStream(actor2.pendingFollowing, follow, token2)))
     })
   })
 })
