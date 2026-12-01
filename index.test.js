@@ -12,6 +12,7 @@ import nock from 'nock'
 import {
   nockSetup,
   nockFormat,
+  addFollower,
   makeActor,
   makeObject,
   nockSignature,
@@ -208,11 +209,6 @@ const getProxy = async (id, actor, token) => {
   } else {
     return await res.json()
   }
-}
-
-const canGetProxy = async (id, actor, token) => {
-  const result = await getProxy(id, actor, token)
-  return !!result
 }
 
 const base64URLEncode = (str) =>
@@ -5269,6 +5265,108 @@ describe('Local API', () => {
       })
     })
 
+    describe('Proxy URL', () => {
+      const username = 'proxyaccesspeer'
+      let actor1
+      let token1
+      let actor2
+      let actor3
+      let token3
+      let pub
+      let priv
+      let followers
+      let self
+
+      const mockNote = (name, audience, allowedKeys, content) => {
+        const path = `/proxy-access/${name}`
+        const note = {
+          '@context': AS2_CONTEXT,
+          id: `https://${PEER_DOMAIN}${path}`,
+          type: 'Note',
+          attributedTo: actor2.id,
+          to: audience,
+          contentMap: { en: content }
+        }
+        const requestKeys = []
+        nock(`https://${PEER_DOMAIN}`)
+          .persist()
+          .get(path)
+          .reply(async function (request) {
+            const signature = request.headers.get('signature') || ''
+            const keyId = signature.match(/(?:^|,)\s*keyId="([^"]+)"/)?.[1]
+            requestKeys.push(keyId)
+            if (allowedKeys && !allowedKeys.includes(keyId)) {
+              return [403, 'Forbidden']
+            }
+            return [200, JSON.stringify(note), { 'Content-Type': AS2_MEDIA_TYPE }]
+          })
+        return { note, requestKeys }
+      }
+
+      const checkProxy = async (fixture, actor, token, status) => {
+        const requestCount = fixture.requestKeys.length
+        const res = await request.post(localPath(actor.endpoints.proxyUrl))
+          .type('form')
+          .set('Authorization', `Bearer ${token}`)
+          .send({ id: fixture.note.id })
+        assert.strictEqual(res.status, status, res.text)
+        const keys = fixture.requestKeys.slice(requestCount)
+        if (!fixture.note.to.includes(PUBLIC)) {
+          assert.ok(keys.length > 0, 'Restricted notes must be fetched for each reader')
+        }
+        for (const key of keys) {
+          assert.strictEqual(key, idOf(actor.publicKey))
+        }
+        if (status === 200) {
+          assert.deepStrictEqual(res.body, fixture.note)
+        }
+      }
+
+      before(async () => {
+        [actor1, token1] = await registerActor();
+        [actor3, token3] = await registerActor()
+        actor2 = await makePeerActor(username)
+        addFollower(username, actor1.id, PEER_DOMAIN)
+        const readerKey = idOf(actor1.publicKey)
+        pub = mockNote('public', [PUBLIC], null, 'Hello, world!')
+        priv = mockNote('private', [actor1.id], [readerKey], `Hello, ${actor1.name}!`)
+        followers = mockNote('followers', [idOf(actor2.followers)], [readerKey], 'Hello, followers!')
+        self = mockNote('self', [actor2.id], [idOf(actor2.publicKey)], 'Hello, self!')
+      })
+
+      it('follower can get public note through proxy', async () => {
+        await checkProxy(pub, actor1, token1, 200)
+      })
+
+      it('follower can get private note through proxy', async () => {
+        await checkProxy(priv, actor1, token1, 200)
+      })
+
+      it('follower can get followers-only note through proxy', async () => {
+        await checkProxy(followers, actor1, token1, 200)
+      })
+
+      it('follower cannot get self-only note through proxy', async () => {
+        await checkProxy(self, actor1, token1, 404)
+      })
+
+      it('random can get public note through proxy', async () => {
+        await checkProxy(pub, actor3, token3, 200)
+      })
+
+      it('random cannot get private note through proxy', async () => {
+        await checkProxy(priv, actor3, token3, 404)
+      })
+
+      it('random cannot get followers-only note through proxy', async () => {
+        await checkProxy(followers, actor3, token3, 404)
+      })
+
+      it('random cannot get self-only note through proxy', async () => {
+        await checkProxy(self, actor3, token3, 404)
+      })
+    })
+
     describe('Link types', () => {
       const username = 'linktypespeer'
       let actor1
@@ -6525,116 +6623,6 @@ describe('onepage.pub', () => {
       })
       await settle(REMOTE_PORT)
       assert(!(await isInStream(actor1.inbox, createNote, token1)))
-    })
-  })
-
-  describe('Proxy URL', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let actor3 = null
-    let token3 = null
-    let follow = null
-    let pub = null
-    let priv = null
-    let followers = null
-    let self = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT);
-      [actor3, token3] = await registerActor()
-      follow = await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: actor2.id,
-        type: 'Follow',
-        object: actor2.id
-      })
-      await settle(MAIN_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: actor1.id,
-        type: 'Accept',
-        object: follow.id
-      })
-      await settle(REMOTE_PORT)
-      pub = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, world!'
-          }
-        }
-      })
-      priv = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [actor1.id],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: `Hello, ${actor1.name}!`
-          }
-        }
-      })
-      followers = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [actor2.followers],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, followers!'
-          }
-        }
-      })
-      self = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [actor2.id],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, self!'
-          }
-        }
-      })
-      await settle(REMOTE_PORT)
-    })
-
-    it('follower can get public note through proxy', async () => {
-      assert(await canGetProxy(pub.object.id, actor1, token1))
-    })
-
-    it('follower can get private note through proxy', async () => {
-      assert(await canGetProxy(priv.object.id, actor1, token1))
-    })
-
-    it('follower can get followers-only note through proxy', async () => {
-      assert(await canGetProxy(followers.object.id, actor1, token1))
-    })
-
-    it('follower cannot get self-only note through proxy', async () => {
-      assert(!(await canGetProxy(self.object.id, actor1, token1)))
-    })
-
-    it('random can get public note through proxy', async () => {
-      assert(await canGetProxy(pub.object.id, actor3, token3))
-    })
-
-    it('random cannot get private note through proxy', async () => {
-      assert(!(await canGetProxy(priv.object.id, actor3, token3)))
-    })
-
-    it('random cannot get followers-only note through proxy', async () => {
-      assert(!(await canGetProxy(followers.object.id, actor3, token3)))
-    })
-
-    it('random cannot get self-only note through proxy', async () => {
-      assert(!(await canGetProxy(self.object.id, actor3, token3)))
     })
   })
 

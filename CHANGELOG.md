@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Run 17 OAuth tests and five collection tests with Supertest and mocked remotes, replacing three HTTPS peer fixtures with nock.
 - Run Link types tests with Supertest and mocked remotes, separately checking outgoing deliveries, signed incoming activities, and proxy fetches.
 - Run 14 OAuth scope and token restriction tests with Supertest and private nock Note fixtures, checking that denied requests do not fetch remote content and authorization-code checks use the actual code.
+- Run eight proxy access tests with Supertest and nock, verifying signing key selection, access decisions, and cache isolation between users.
 
 ## [0.20.2] - 2026-10-21
 
