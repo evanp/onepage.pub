@@ -2447,6 +2447,10 @@ export async function makeApp (env = {}) {
         } else {
           logger.debug(`Remote delivery for ${activity.id} to ${addressee}`)
           other = await ActivityObject.get(addressee, { subject: owner })
+          if (!other) {
+            logger.warn(`Cannot find ${addressee}`)
+            return
+          }
           const inboxProp = await other.prop('inbox')
           if (!inboxProp) {
             logger.warn(`Cannot deliver to ${addressee}: no 'inbox' property`)

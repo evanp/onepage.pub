@@ -7,7 +7,8 @@ import path from 'node:path'
 import https from 'node:https'
 import fs from 'node:fs'
 import { promisify } from 'node:util'
-import { Blob } from 'node:buffer'
+import supertest from 'supertest'
+import { makeApp } from './index.js'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 
@@ -326,13 +327,6 @@ const base64URLEncode = (str) =>
     .replace(/\//g, '_')
     .replace(/=/g, '')
 
-const cantUpdate = async (actor, token, object, properties) => {
-  return failActivity(actor, token, {
-    type: 'Update',
-    object: { ...object, ...properties }
-  })
-}
-
 const settle = async (port = MAIN_PORT) => {
   let count = null
 
@@ -399,46 +393,227 @@ function parseAuthenticateHeader (header) {
 
 // Start tests
 
-describe('onepage.pub', () => {
-  let child = null
-  let remote = null
-  let client = null
+const LOCAL_ORIGIN = 'https://local.example'
+const LOCAL_HOST = new URL(LOCAL_ORIGIN).host
+
+const makeLocalApp = async (props = {}) => {
+  const uploadDir = await fs.promises.mkdtemp(path.join(tmpdir(), 'onepage-pub-local-'))
+  let app
+  try {
+    app = await makeApp({
+      OPP_DATABASE: ':memory:',
+      OPP_ORIGIN: LOCAL_ORIGIN,
+      OPP_LOG_LEVEL: 'silent',
+      OPP_UPLOAD_DIR: uploadDir,
+      ...props
+    })
+  } catch (err) {
+    await fs.promises.rm(uploadDir, { recursive: true, force: true })
+    throw err
+  }
+  return {
+    app,
+    request: supertest(app),
+    close: async () => {
+      try {
+        await app.close()
+      } finally {
+        await fs.promises.rm(uploadDir, { recursive: true, force: true })
+      }
+    }
+  }
+}
+
+describe('Local API', () => {
+  let fixture
+  let request
+
+  const localPath = (id) => {
+    const url = new URL(id, LOCAL_ORIGIN)
+    assert.strictEqual(url.origin, LOCAL_ORIGIN)
+    return url.pathname + url.search
+  }
 
   before(async () => {
-    child = await startServer(MAIN_PORT)
-    remote = await startServer(REMOTE_PORT)
-    client = await startClientServer(CLIENT_PORT)
+    fixture = await makeLocalApp()
+    request = fixture.request
   })
 
-  after(() => {
-    child.kill('SIGTERM')
-    remote.kill('SIGTERM')
-    client.close()
+  after(async () => {
+    if (fixture) {
+      await settle()
+      await fixture.close()
+    }
   })
+
+  const registerUser = (() => {
+    let i = 100
+    return async () => {
+      i++
+      const username = `testuser${i}`
+      const password = `testpassword${i}`
+      const reg = await request.post('/register')
+        .type('form')
+        .send({ username, password, confirmation: password })
+        .expect(200)
+      const token = reg.text.match(/<span class="token">(.*?)<\/span>/)[1]
+      const cookie = (reg.headers['set-cookie'] || [])
+        .map(value => value.split(';')[0])
+        .join('; ')
+      return [username, token, password, cookie]
+    }
+  })()
+
+  const userToActor = async (username) => {
+    const res = await request.get('/.well-known/webfinger')
+      .set('Host', LOCAL_HOST)
+      .query({ resource: `acct:${username}@${new URL(LOCAL_ORIGIN).host}` })
+      .expect(200)
+    const actorId = res.body.links[0].href
+    const actorRes = await request.get(localPath(actorId))
+      .set('Accept', AS2)
+      .expect(200)
+    return actorRes.body
+  }
+
+  const registerActor = async () => {
+    const [username, token, , cookie] = await registerUser()
+    const actor = await userToActor(username)
+    return [actor, token, cookie]
+  }
+
+  const doActivity = async (actor, token, activity) => {
+    const res = await request.post(localPath(actor.outbox))
+      .set('Content-Type', AS2)
+      .set('Authorization', `Bearer ${token}`)
+      .send(activity)
+    if (res.status !== 201) {
+      throw new Error(`Bad status code ${res.status}: ${res.text}`)
+    }
+    return res.body
+  }
+
+  const failActivity = async (actor, token, activity) => {
+    const res = await request.post(localPath(actor.outbox))
+      .set('Content-Type', AS2)
+      .set('Authorization', `Bearer ${token}`)
+      .send(activity)
+    if (res.status >= 200 && res.status <= 299) {
+      throw new Error(
+        `Good status code ${res.status} for activity that should fail: ${res.text}`
+      )
+    }
+    return res.status
+  }
+
+  const getObject = async (id, token = null) => {
+    const headers = {
+      Accept:
+        'application/ld+json; profile="https://www.w3.org/ns/activitystreams",application/activity+json,application/json'
+    }
+    if (token) {
+      headers.Authorization = `Bearer ${token}`
+    }
+    const res = await request.get(localPath(id))
+      .set(headers)
+    if (res.status !== 200) {
+      throw new Error(`Bad status code ${res.status}`)
+    }
+    return res.body
+  }
+
+  const getMembers = async (collection, token = null) => {
+    const url = typeof collection === 'string' ? collection : collection.id
+    if (!url) {
+      throw new Error(`Invalid collection ${collection}`)
+    }
+    const coll = await getObject(url, token)
+    if ('orderedItems' in coll) {
+      return coll.orderedItems
+    } else if ('items' in coll) {
+      return coll.items
+    } else if ('first' in coll) {
+      let members = []
+      let pageObj = null
+      for (let page = coll.first; page; page = pageObj.next) {
+        const pageId = typeof page === 'string' ? page : page.id
+        pageObj = await getObject(pageId, token)
+        for (const prop of ['orderedItems', 'items']) {
+          if (prop in pageObj) {
+            members = members.concat(pageObj[prop])
+          }
+        }
+      }
+      return members
+    } else {
+      throw new Error(
+        `Invalid collection ${url}: no items, orderedItems, or first`
+      )
+    }
+  }
+
+  const isInStream = async (collection, object, token = null) => {
+    const objectId = typeof object === 'string' ? object : object.id
+    const members = await getMembers(collection, token)
+    return members.some((item) => item.id === objectId)
+  }
+
+  const getProxy = async (id, actor, token) => {
+    const res = await request.post(localPath(actor.endpoints.proxyUrl))
+      .type('form')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ id })
+    if (res.status !== 200) {
+      return false
+    } else {
+      return res.body
+    }
+  }
+
+  const cantUpdate = async (actor, token, object, properties) => {
+    return failActivity(actor, token, {
+      type: 'Update',
+      object: { ...object, ...properties }
+    })
+  }
+
+  const settle = async () => {
+    let count = null
+
+    do {
+      const res = await request.get('/queue')
+        .expect(200)
+      count = res.body
+      if (count > 0) {
+        await delay(1)
+      }
+    } while (count > 0)
+  }
 
   describe('Root object', () => {
     it('can get the root object', async () => {
-      const res = await fetch(`https://localhost:${MAIN_PORT}/`, {
-        headers: {
+      const res = await request.get(localPath(`${LOCAL_ORIGIN}/`))
+        .set('Host', LOCAL_HOST)
+        .set({
           Accept:
             'application/activity+json,application/ld+json,application/json'
-        }
-      })
-      const obj = await res.json()
+        })
+      const obj = res.body
       assert.strictEqual(obj.type, 'Service')
       assert.strictEqual(obj.name, 'One Page Pub')
-      assert.strictEqual(obj.id, `https://localhost:${MAIN_PORT}/`)
-      assert.strictEqual(obj.preferredUsername, `localhost:${MAIN_PORT}`)
+      assert.strictEqual(obj.id, `${LOCAL_ORIGIN}/`)
+      assert.strictEqual(obj.preferredUsername, `${LOCAL_HOST}`)
     })
   })
 
   describe('Registration', () => {
     it('can get a registration form', async () => {
-      const res = await fetch(`https://localhost:${MAIN_PORT}/register`)
-      const body = await res.text()
+      const res = await request.get(localPath(`${LOCAL_ORIGIN}/register`))
+        .set('Host', LOCAL_HOST)
+      const body = res.text
       assert.strictEqual(res.status, 200)
       assert.strictEqual(
-        res.headers.get('Content-Type'),
+        res.headers['content-type'],
         'text/html; charset=utf-8'
       )
       assert(body.includes('<form'))
@@ -450,23 +625,22 @@ describe('onepage.pub', () => {
     it('can register a user', async () => {
       const username = 'testuser1'
       const password = 'testpassword1'
-      const res = await fetch(`https://localhost:${MAIN_PORT}/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: querystring.stringify({
+      const res = await request.post(localPath(`${LOCAL_ORIGIN}/register`))
+        .set('Host', LOCAL_HOST)
+        .set({ 'Content-Type': 'application/x-www-form-urlencoded' })
+        .send(querystring.stringify({
           username,
           password,
           confirmation: password
-        })
-      })
-      const body = await res.text()
+        }))
+      const body = res.text
       assert.strictEqual(
         res.status,
         200,
         `Bad status code ${res.status}: ${body}`
       )
       assert.strictEqual(
-        res.headers.get('Content-Type'),
+        res.headers['content-type'],
         'text/html; charset=utf-8'
       )
       assert(body.includes('Registered'))
@@ -481,23 +655,22 @@ describe('onepage.pub', () => {
       [username] = await registerUser()
     })
     it('can get information about a user', async () => {
-      const res = await fetch(
-        `https://localhost:${MAIN_PORT}/.well-known/webfinger?resource=acct:${username}@localhost:${MAIN_PORT}`
-      )
+      const res = await request.get(localPath(`${LOCAL_ORIGIN}/.well-known/webfinger?resource=acct:${username}@${LOCAL_HOST}`))
+        .set('Host', LOCAL_HOST)
       assert.strictEqual(res.status, 200)
       assert.strictEqual(
-        res.headers.get('Content-Type'),
+        res.headers['content-type'],
         'application/jrd+json; charset=utf-8'
       )
-      const obj = await res.json()
+      const obj = res.body
       assert.strictEqual(
         obj.subject,
-        `acct:${username}@localhost:${MAIN_PORT}`
+        `acct:${username}@${LOCAL_HOST}`
       )
       assert.strictEqual(obj.links[0].rel, 'self')
       assert.strictEqual(obj.links[0].type, 'application/activity+json')
       assert(
-        obj.links[0].href.startsWith(`https://localhost:${MAIN_PORT}/person/`)
+        obj.links[0].href.startsWith(`${LOCAL_ORIGIN}/person/`)
       )
     })
   })
@@ -511,13 +684,13 @@ describe('onepage.pub', () => {
 
     before(async () => {
       [username] = await registerUser()
-      const res = await fetch(
-        `https://localhost:${MAIN_PORT}/.well-known/webfinger?resource=acct:${username}@localhost:${MAIN_PORT}`
-      )
-      const obj = await res.json()
+      const res = await request.get(localPath(`${LOCAL_ORIGIN}/.well-known/webfinger?resource=acct:${username}@${LOCAL_HOST}`))
+        .set('Host', LOCAL_HOST)
+      const obj = res.body
       actorId = obj.links[0].href
-      actorRes = await fetch(actorId)
-      actorBody = await actorRes.text()
+      actorRes = await request.get(localPath(actorId))
+        .set('Host', LOCAL_HOST)
+      actorBody = actorRes.text
       actorObj = actorRes.status === 200 ? JSON.parse(actorBody) : null
     })
 
@@ -527,7 +700,7 @@ describe('onepage.pub', () => {
         200,
         `Bad status code ${actorRes.status}: ${actorBody}`
       )
-      assert.strictEqual(actorRes.headers.get('Content-Type'), AS2_MEDIA_TYPE)
+      assert.strictEqual(actorRes.headers['content-type'], AS2_MEDIA_TYPE)
     })
 
     it('has the as2 @context', () => {
@@ -577,7 +750,7 @@ describe('onepage.pub', () => {
       assert.equal('string', typeof actorObj.inbox)
       assert(
         actorObj.inbox.startsWith(
-          `https://localhost:${MAIN_PORT}/orderedcollection/`
+          `${LOCAL_ORIGIN}/orderedcollection/`
         )
       )
     })
@@ -586,7 +759,7 @@ describe('onepage.pub', () => {
       assert.equal('string', typeof actorObj.outbox)
       assert(
         actorObj.outbox.startsWith(
-          `https://localhost:${MAIN_PORT}/orderedcollection/`
+          `${LOCAL_ORIGIN}/orderedcollection/`
         )
       )
     })
@@ -595,7 +768,7 @@ describe('onepage.pub', () => {
       assert.equal('string', typeof actorObj.followers)
       assert(
         actorObj.followers.startsWith(
-          `https://localhost:${MAIN_PORT}/orderedcollection/`
+          `${LOCAL_ORIGIN}/orderedcollection/`
         )
       )
     })
@@ -604,7 +777,7 @@ describe('onepage.pub', () => {
       assert.equal('string', typeof actorObj.following)
       assert(
         actorObj.following.startsWith(
-          `https://localhost:${MAIN_PORT}/orderedcollection/`
+          `${LOCAL_ORIGIN}/orderedcollection/`
         )
       )
     })
@@ -613,7 +786,7 @@ describe('onepage.pub', () => {
       assert.equal('string', typeof actorObj.liked)
       assert(
         actorObj.liked.startsWith(
-          `https://localhost:${MAIN_PORT}/orderedcollection/`
+          `${LOCAL_ORIGIN}/orderedcollection/`
         )
       )
     })
@@ -623,7 +796,7 @@ describe('onepage.pub', () => {
       assert.equal('string', typeof actorObj.blocked.id)
       assert(
         actorObj.blocked.id.startsWith(
-          `https://localhost:${MAIN_PORT}/orderedcollection/`
+          `${LOCAL_ORIGIN}/orderedcollection/`
         )
       )
     })
@@ -633,7 +806,7 @@ describe('onepage.pub', () => {
       assert.equal('string', typeof actorObj.pendingFollowers.id)
       assert(
         actorObj.pendingFollowers.id.startsWith(
-          `https://localhost:${MAIN_PORT}/orderedcollection/`
+          `${LOCAL_ORIGIN}/orderedcollection/`
         )
       )
     })
@@ -643,7 +816,7 @@ describe('onepage.pub', () => {
       assert.equal('string', typeof actorObj.pendingFollowing.id)
       assert(
         actorObj.pendingFollowing.id.startsWith(
-          `https://localhost:${MAIN_PORT}/orderedcollection/`
+          `${LOCAL_ORIGIN}/orderedcollection/`
         )
       )
     })
@@ -653,7 +826,7 @@ describe('onepage.pub', () => {
       assert.equal('object', typeof actorObj.publicKey)
       assert.equal('string', typeof actorObj.publicKey.id)
       assert(
-        actorObj.publicKey.id.startsWith(`https://localhost:${MAIN_PORT}/cryptographickey/`)
+        actorObj.publicKey.id.startsWith(`${LOCAL_ORIGIN}/cryptographickey/`)
       )
       assert.equal('string', typeof actorObj.publicKey.type)
       assert.equal('CryptographicKey', actorObj.publicKey.type)
@@ -682,10 +855,11 @@ describe('onepage.pub', () => {
       [, token2] = await registerActor()
     })
     it('can get actor inbox', async () => {
-      const res = await fetch(actor.inbox)
+      const res = await request.get(localPath(actor.inbox))
+        .set('Host', LOCAL_HOST)
       assert.strictEqual(res.status, 200)
-      assert.strictEqual(res.headers.get('Content-Type'), AS2_MEDIA_TYPE)
-      const obj = await res.json()
+      assert.strictEqual(res.headers['content-type'], AS2_MEDIA_TYPE)
+      const obj = res.body
       assert.strictEqual(obj.id, actor.inbox)
       assert.strictEqual(obj.type, 'OrderedCollection')
       assert.strictEqual(obj.totalItems, 0)
@@ -693,15 +867,16 @@ describe('onepage.pub', () => {
       assert(obj.first)
       assert(
         obj.first.id.startsWith(
-          `https://localhost:${MAIN_PORT}/orderedcollectionpage/`
+          `${LOCAL_ORIGIN}/orderedcollectionpage/`
         )
       )
     })
     it('can get actor outbox', async () => {
-      const res = await fetch(actor.outbox)
+      const res = await request.get(localPath(actor.outbox))
+        .set('Host', LOCAL_HOST)
       assert.strictEqual(res.status, 200)
-      assert.strictEqual(res.headers.get('Content-Type'), AS2_MEDIA_TYPE)
-      const obj = await res.json()
+      assert.strictEqual(res.headers['content-type'], AS2_MEDIA_TYPE)
+      const obj = res.body
       assert.strictEqual(obj.id, actor.outbox)
       assert.strictEqual(obj.type, 'OrderedCollection')
       assert.strictEqual(obj.totalItems, 0)
@@ -709,15 +884,16 @@ describe('onepage.pub', () => {
       assert(obj.first)
       assert(
         obj.first.id.startsWith(
-          `https://localhost:${MAIN_PORT}/orderedcollectionpage/`
+          `${LOCAL_ORIGIN}/orderedcollectionpage/`
         )
       )
     })
     it('can get actor followers', async () => {
-      const res = await fetch(actor.followers)
+      const res = await request.get(localPath(actor.followers))
+        .set('Host', LOCAL_HOST)
       assert.strictEqual(res.status, 200)
-      assert.strictEqual(res.headers.get('Content-Type'), AS2_MEDIA_TYPE)
-      const obj = await res.json()
+      assert.strictEqual(res.headers['content-type'], AS2_MEDIA_TYPE)
+      const obj = res.body
       assert.strictEqual(obj.id, actor.followers)
       assert.strictEqual(obj.type, 'OrderedCollection')
       assert.strictEqual(obj.totalItems, 0)
@@ -725,15 +901,16 @@ describe('onepage.pub', () => {
       assert(obj.first)
       assert(
         obj.first.id.startsWith(
-          `https://localhost:${MAIN_PORT}/orderedcollectionpage/`
+          `${LOCAL_ORIGIN}/orderedcollectionpage/`
         )
       )
     })
     it('can get actor following', async () => {
-      const res = await fetch(actor.following)
+      const res = await request.get(localPath(actor.following))
+        .set('Host', LOCAL_HOST)
       assert.strictEqual(res.status, 200)
-      assert.strictEqual(res.headers.get('Content-Type'), AS2_MEDIA_TYPE)
-      const obj = await res.json()
+      assert.strictEqual(res.headers['content-type'], AS2_MEDIA_TYPE)
+      const obj = res.body
       assert.strictEqual(obj.id, actor.following)
       assert.strictEqual(obj.type, 'OrderedCollection')
       assert.strictEqual(obj.totalItems, 0)
@@ -741,15 +918,16 @@ describe('onepage.pub', () => {
       assert(obj.first)
       assert(
         obj.first.id.startsWith(
-          `https://localhost:${MAIN_PORT}/orderedcollectionpage/`
+          `${LOCAL_ORIGIN}/orderedcollectionpage/`
         )
       )
     })
     it('can get actor liked', async () => {
-      const res = await fetch(actor.liked)
+      const res = await request.get(localPath(actor.liked))
+        .set('Host', LOCAL_HOST)
       assert.strictEqual(res.status, 200)
-      assert.strictEqual(res.headers.get('Content-Type'), AS2_MEDIA_TYPE)
-      const obj = await res.json()
+      assert.strictEqual(res.headers['content-type'], AS2_MEDIA_TYPE)
+      const obj = res.body
       assert.strictEqual(obj.id, actor.liked)
       assert.strictEqual(obj.type, 'OrderedCollection')
       assert.strictEqual(obj.totalItems, 0)
@@ -757,34 +935,35 @@ describe('onepage.pub', () => {
       assert(obj.first)
       assert(
         obj.first.id.startsWith(
-          `https://localhost:${MAIN_PORT}/orderedcollectionpage/`
+          `${LOCAL_ORIGIN}/orderedcollectionpage/`
         )
       )
     })
 
     it('cannot get actor blocked without authentication', async () => {
-      const res = await fetch(actor.blocked.id)
+      const res = await request.get(localPath(actor.blocked.id))
+        .set('Host', LOCAL_HOST)
       assert.strictEqual(res.status, 401)
     })
 
     it('cannot get actor blocked with other user authentication', async () => {
-      const res = await fetch(actor.blocked.id, {
-        headers: {
+      const res = await request.get(localPath(actor.blocked.id))
+        .set('Host', LOCAL_HOST)
+        .set({
           Authorization: `Bearer ${token2}`
-        }
-      })
+        })
       assert.strictEqual(res.status, 403)
     })
 
     it('can get actor blocked with authentication', async () => {
-      const res = await fetch(actor.blocked.id, {
-        headers: {
+      const res = await request.get(localPath(actor.blocked.id))
+        .set('Host', LOCAL_HOST)
+        .set({
           Authorization: `Bearer ${token}`
-        }
-      })
+        })
       assert.strictEqual(res.status, 200)
-      assert.strictEqual(res.headers.get('Content-Type'), AS2_MEDIA_TYPE)
-      const obj = await res.json()
+      assert.strictEqual(res.headers['content-type'], AS2_MEDIA_TYPE)
+      const obj = res.body
       assert.strictEqual(obj.id, actor.blocked.id)
       assert.strictEqual(obj.type, 'OrderedCollection')
       assert.strictEqual(obj.totalItems, 0)
@@ -792,34 +971,35 @@ describe('onepage.pub', () => {
       assert(obj.first)
       assert(
         obj.first.id.startsWith(
-          `https://localhost:${MAIN_PORT}/orderedcollectionpage/`
+          `${LOCAL_ORIGIN}/orderedcollectionpage/`
         )
       )
     })
 
     it('cannot get actor pendingFollowers without authentication', async () => {
-      const res = await fetch(actor.pendingFollowers.id)
+      const res = await request.get(localPath(actor.pendingFollowers.id))
+        .set('Host', LOCAL_HOST)
       assert.strictEqual(res.status, 401)
     })
 
     it('cannot get actor pendingFollowers with other user authentication', async () => {
-      const res = await fetch(actor.pendingFollowers.id, {
-        headers: {
+      const res = await request.get(localPath(actor.pendingFollowers.id))
+        .set('Host', LOCAL_HOST)
+        .set({
           Authorization: `Bearer ${token2}`
-        }
-      })
+        })
       assert.strictEqual(res.status, 403)
     })
 
     it('can get actor pendingFollowers', async () => {
-      const res = await fetch(actor.pendingFollowers.id, {
-        headers: {
+      const res = await request.get(localPath(actor.pendingFollowers.id))
+        .set('Host', LOCAL_HOST)
+        .set({
           Authorization: `Bearer ${token}`
-        }
-      })
+        })
       assert.strictEqual(res.status, 200)
-      assert.strictEqual(res.headers.get('Content-Type'), AS2_MEDIA_TYPE)
-      const obj = await res.json()
+      assert.strictEqual(res.headers['content-type'], AS2_MEDIA_TYPE)
+      const obj = res.body
       assert.strictEqual(obj.id, actor.pendingFollowers.id)
       assert.strictEqual(obj.type, 'OrderedCollection')
       assert.strictEqual(obj.totalItems, 0)
@@ -827,34 +1007,35 @@ describe('onepage.pub', () => {
       assert(obj.first)
       assert(
         obj.first.id.startsWith(
-          `https://localhost:${MAIN_PORT}/orderedcollectionpage/`
+          `${LOCAL_ORIGIN}/orderedcollectionpage/`
         )
       )
     })
 
     it('cannot get actor pendingFollowing without authentication', async () => {
-      const res = await fetch(actor.pendingFollowing.id)
+      const res = await request.get(localPath(actor.pendingFollowing.id))
+        .set('Host', LOCAL_HOST)
       assert.strictEqual(res.status, 401)
     })
 
     it('cannot get actor pendingFollowing with other user authentication', async () => {
-      const res = await fetch(actor.pendingFollowing.id, {
-        headers: {
+      const res = await request.get(localPath(actor.pendingFollowing.id))
+        .set('Host', LOCAL_HOST)
+        .set({
           Authorization: `Bearer ${token2}`
-        }
-      })
+        })
       assert.strictEqual(res.status, 403)
     })
 
     it('can get actor pendingFollowing', async () => {
-      const res = await fetch(actor.pendingFollowing.id, {
-        headers: {
+      const res = await request.get(localPath(actor.pendingFollowing.id))
+        .set('Host', LOCAL_HOST)
+        .set({
           Authorization: `Bearer ${token}`
-        }
-      })
+        })
       assert.strictEqual(res.status, 200)
-      assert.strictEqual(res.headers.get('Content-Type'), AS2_MEDIA_TYPE)
-      const obj = await res.json()
+      assert.strictEqual(res.headers['content-type'], AS2_MEDIA_TYPE)
+      const obj = res.body
       assert.strictEqual(obj.id, actor.pendingFollowing.id)
       assert.strictEqual(obj.type, 'OrderedCollection')
       assert.strictEqual(obj.totalItems, 0)
@@ -862,7 +1043,7 @@ describe('onepage.pub', () => {
       assert(obj.first)
       assert(
         obj.first.id.startsWith(
-          `https://localhost:${MAIN_PORT}/orderedcollectionpage/`
+          `${LOCAL_ORIGIN}/orderedcollectionpage/`
         )
       )
     })
@@ -883,15 +1064,14 @@ describe('onepage.pub', () => {
 
     before(async () => {
       [actor, token] = await registerActor()
-      res = await fetch(actor.outbox, {
-        method: 'POST',
-        headers: {
+      res = await request.post(localPath(actor.outbox))
+        .set('Host', LOCAL_HOST)
+        .set({
           'Content-Type': AS2_MEDIA_TYPE,
           Authorization: `Bearer ${token}`
-        },
-        body: JSON.stringify(activity)
-      })
-      body = await res.text()
+        })
+        .send(activity)
+      body = res.text
       obj = JSON.parse(body)
     })
     it('has the correct HTTP response', async () => {
@@ -900,12 +1080,12 @@ describe('onepage.pub', () => {
         201,
         `Bad status code ${res.status}: ${body}`
       )
-      assert.strictEqual(res.headers.get('Content-Type'), AS2_MEDIA_TYPE)
+      assert.strictEqual(res.headers['content-type'], AS2_MEDIA_TYPE)
     })
 
     it('exposes the Location header to CORS clients', async () => {
       assert.strictEqual(
-        res.headers.get('Access-Control-Expose-Headers'),
+        res.headers['access-control-expose-headers'],
         'Location'
       )
     })
@@ -923,14 +1103,17 @@ describe('onepage.pub', () => {
     })
 
     it("appears in the actor's inbox", async () => {
-      const inbox = await (await fetch(actor.inbox)).json()
+      const inbox = (await request.get(localPath(actor.inbox))
+        .set('Host', LOCAL_HOST)).body
       const inboxPage = await getObject(inbox.first.id, token)
       assert(inboxPage.orderedItems.some((act) => act.id === obj.id))
     })
 
     it("appears in the actor's outbox", async () => {
-      const outbox = await (await fetch(actor.outbox)).json()
-      const outboxPage = await (await fetch(outbox.first.id)).json()
+      const outbox = (await request.get(localPath(actor.outbox))
+        .set('Host', LOCAL_HOST)).body
+      const outboxPage = (await request.get(localPath(outbox.first.id))
+        .set('Host', LOCAL_HOST)).body
       assert(outboxPage.orderedItems.some((act) => act.id === obj.id))
     })
   })
@@ -950,16 +1133,15 @@ describe('onepage.pub', () => {
 
     before(async () => {
       [actor, token] = await registerActor()
-      res = await fetch(actor.outbox, {
-        method: 'POST',
-        headers: {
+      res = await request.post(localPath(actor.outbox))
+        .set('Host', LOCAL_HOST)
+        .set({
           'Content-Type':
             'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
           Authorization: `Bearer ${token}`
-        },
-        body: JSON.stringify(activity)
-      })
-      body = await res.text()
+        })
+        .send(activity)
+      body = res.text
       obj = JSON.parse(body)
     })
     it('has the correct HTTP response', async () => {
@@ -968,7 +1150,7 @@ describe('onepage.pub', () => {
         201,
         `Bad status code ${res.status}: ${body}`
       )
-      assert.strictEqual(res.headers.get('Content-Type'), AS2_MEDIA_TYPE)
+      assert.strictEqual(res.headers['content-type'], AS2_MEDIA_TYPE)
     })
 
     it('has an object id', async () => {
@@ -984,14 +1166,17 @@ describe('onepage.pub', () => {
     })
 
     it("appears in the actor's inbox", async () => {
-      const inbox = await (await fetch(actor.inbox)).json()
+      const inbox = (await request.get(localPath(actor.inbox))
+        .set('Host', LOCAL_HOST)).body
       const inboxPage = await getObject(inbox.first.id, token)
       assert(inboxPage.orderedItems.some((act) => act.id === obj.id))
     })
 
     it("appears in the actor's outbox", async () => {
-      const outbox = await (await fetch(actor.outbox)).json()
-      const outboxPage = await (await fetch(outbox.first.id)).json()
+      const outbox = (await request.get(localPath(actor.outbox))
+        .set('Host', LOCAL_HOST)).body
+      const outboxPage = (await request.get(localPath(outbox.first.id))
+        .set('Host', LOCAL_HOST)).body
       assert(outboxPage.orderedItems.some((act) => act.id === obj.id))
     })
   })
@@ -1009,130 +1194,44 @@ describe('onepage.pub', () => {
         type: 'IntransitiveActivity',
         to: [actor1.id]
       }
-      const res = await fetch(actor1.outbox, {
-        method: 'POST',
-        headers: {
+      const res = await request.post(localPath(actor1.outbox))
+        .set('Host', LOCAL_HOST)
+        .set({
           'Content-Type':
             'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
           Authorization: `Bearer ${token1}`
-        },
-        body: JSON.stringify(input)
-      })
-      const body = await res.text()
+        })
+        .send(input)
+      const body = res.text
       activity = JSON.parse(body)
     })
 
     it('author can see own private activity', async () => {
-      const outbox = await (
-        await fetch(actor1.outbox, {
-          headers: {
-            Authorization: `Bearer ${token1}`
-          }
-        })
-      ).json()
-      const outboxPage = await (
-        await fetch(outbox.first.id, {
-          headers: {
-            Authorization: `Bearer ${token1}`
-          }
-        })
-      ).json()
+      const outbox = (await request.get(localPath(actor1.outbox))
+        .set('Host', LOCAL_HOST)
+        .set({
+          Authorization: `Bearer ${token1}`
+        })).body
+      const outboxPage = (await request.get(localPath(outbox.first.id))
+        .set('Host', LOCAL_HOST)
+        .set({
+          Authorization: `Bearer ${token1}`
+        })).body
       assert(outboxPage.orderedItems.some((val) => val.id === activity.id))
     })
 
     it('others cannot see a private activity', async () => {
-      const outbox = await (
-        await fetch(actor1.outbox, {
-          headers: {
-            Authorization: `Bearer ${token2}`
-          }
-        })
-      ).json()
-      const outboxPage = await (
-        await fetch(outbox.first.id, {
-          headers: {
-            Authorization: `Bearer ${token2}`
-          }
-        })
-      ).json()
-      assert(outboxPage.orderedItems.every((val) => val.id !== activity.id))
-    })
-  })
-
-  describe('Remote delivery', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-
-    before(async () => {
-      [actor1, token1] = await registerActor(MAIN_PORT);
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-    })
-
-    it('sends to remote addressees', async () => {
-      const activity = {
-        '@context': AS2_CONTEXT,
-        type: 'IntransitiveActivity',
-        to: actor2.id
-      }
-      const res = await fetch(actor1.outbox, {
-        method: 'POST',
-        headers: {
-          'Content-Type':
-            'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
-          Authorization: `Bearer ${token1}`
-        },
-        body: JSON.stringify(activity)
-      })
-      const body = await res.text()
-      const obj = JSON.parse(body)
-      await settle(MAIN_PORT)
-      const inboxRes = await fetch(actor2.inbox, {
-        headers: { Authorization: `Bearer ${token2}` }
-      })
-      assert(inboxRes.ok)
-      const inbox = await inboxRes.json()
-      const inboxPageRes = await fetch(inbox.first.id, {
-        headers: { Authorization: `Bearer ${token2}` }
-      })
-      assert(inboxPageRes.ok)
-      const inboxPage = await inboxPageRes.json()
-      assert(inboxPage)
-      assert(Array.isArray(inboxPage.orderedItems))
-      assert(inboxPage.orderedItems.some((act) => act.id === obj.id))
-    })
-
-    it('receives from remote senders', async () => {
-      const activity = {
-        '@context': AS2_CONTEXT,
-        type: 'IntransitiveActivity',
-        to: actor1.id
-      }
-      const res = await fetch(actor2.outbox, {
-        method: 'POST',
-        headers: {
-          'Content-Type':
-            'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
+      const outbox = (await request.get(localPath(actor1.outbox))
+        .set('Host', LOCAL_HOST)
+        .set({
           Authorization: `Bearer ${token2}`
-        },
-        body: JSON.stringify(activity)
-      })
-      const body = await res.text()
-      const obj = JSON.parse(body)
-      // Wait for delivery!
-      await settle(REMOTE_PORT)
-      const inbox = await (
-        await fetch(actor1.inbox, {
-          headers: { Authorization: `Bearer ${token1}` }
-        })
-      ).json()
-      const inboxPage = await (
-        await fetch(inbox.first.id, {
-          headers: { Authorization: `Bearer ${token1}` }
-        })
-      ).json()
-      assert(inboxPage.orderedItems.some((act) => act.id === obj.id))
+        })).body
+      const outboxPage = (await request.get(localPath(outbox.first.id))
+        .set('Host', LOCAL_HOST)
+        .set({
+          Authorization: `Bearer ${token2}`
+        })).body
+      assert(outboxPage.orderedItems.every((val) => val.id !== activity.id))
     })
   })
 
@@ -1197,14 +1296,14 @@ describe('onepage.pub', () => {
         type: 'Follow',
         object: actor2.id
       })
-      await settle(MAIN_PORT)
+      await settle()
       await doActivity(actor2, token2, {
         '@context': AS2_CONTEXT,
         to: actor1.id,
         type: 'Accept',
         object: follow.id
       })
-      await settle(MAIN_PORT)
+      await settle()
     })
 
     it("puts the actor in the other's followers", async () => {
@@ -1224,7 +1323,7 @@ describe('onepage.pub', () => {
           en: 'Hello, world!'
         }
       })
-      await settle(MAIN_PORT)
+      await settle()
       assert(await isInStream(actor1.inbox, createNote, token1))
     })
 
@@ -1237,7 +1336,7 @@ describe('onepage.pub', () => {
           en: 'Hello, world!'
         }
       })
-      await settle(MAIN_PORT)
+      await settle()
       assert(await isInStream(actor1.inbox, createNote, token1))
     })
   })
@@ -1320,16 +1419,15 @@ describe('onepage.pub', () => {
           content
         }
       }
-      const res = await fetch(actor1.outbox, {
-        method: 'POST',
-        headers: {
+      const res = await request.post(localPath(actor1.outbox))
+        .set('Host', LOCAL_HOST)
+        .set({
           'Content-Type':
             'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
           Authorization: `Bearer ${token1}`
-        },
-        body: JSON.stringify(source)
-      })
-      const body = await res.text()
+        })
+        .send(source)
+      const body = res.text
       activity = JSON.parse(body)
     })
     it('has a new object ID', async () => {
@@ -1339,13 +1437,13 @@ describe('onepage.pub', () => {
     it('can fetch the new note', async () => {
       assert.equal('object', typeof activity.object)
       assert.equal('string', typeof activity.object.id)
-      const res = await fetch(activity.object.id, {
-        headers: {
+      const res = await request.get(localPath(activity.object.id))
+        .set('Host', LOCAL_HOST)
+        .set({
           Authorization: `Bearer ${token1}`
-        }
-      })
+        })
       assert.equal(200, res.status)
-      const fetched = await res.json()
+      const fetched = res.body
       assert.equal(activity.object?.id, fetched.id)
       assert.equal('Note', fetched.type)
       assert.equal(content, fetched.content)
@@ -1374,16 +1472,15 @@ describe('onepage.pub', () => {
           content
         }
       }
-      const res = await fetch(actor1.outbox, {
-        method: 'POST',
-        headers: {
+      const res = await request.post(localPath(actor1.outbox))
+        .set('Host', LOCAL_HOST)
+        .set({
           'Content-Type':
             'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
           Authorization: `Bearer ${token1}`
-        },
-        body: JSON.stringify(source)
-      })
-      created = await res.json()
+        })
+        .send(source)
+      created = res.body
     })
     it('can update the note', async () => {
       const updateSource = {
@@ -1395,16 +1492,15 @@ describe('onepage.pub', () => {
           contentMap
         }
       }
-      const updateRes = await fetch(actor1.outbox, {
-        method: 'POST',
-        headers: {
+      const updateRes = await request.post(localPath(actor1.outbox))
+        .set('Host', LOCAL_HOST)
+        .set({
           'Content-Type':
             'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
           Authorization: `Bearer ${token1}`
-        },
-        body: JSON.stringify(updateSource)
-      })
-      const updateBody = await updateRes.text()
+        })
+        .send(updateSource)
+      const updateBody = updateRes.text
       assert.equal(
         201,
         updateRes.status,
@@ -1436,10 +1532,10 @@ describe('onepage.pub', () => {
       assert.notEqual(updated.object.updated, created.object.updated)
     })
     it('can fetch the updated note', async () => {
-      const res = await fetch(updated.object.id, {
-        headers: { Authorization: `Bearer ${token1}` }
-      })
-      const fetched = await res.json()
+      const res = await request.get(localPath(updated.object.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token1}` })
+      const fetched = res.body
       assert.equal(updated.object.id, fetched.id)
       assert.equal('Note', fetched.type)
       assert.equal(contentMap.en, fetched.contentMap.en)
@@ -1463,31 +1559,29 @@ describe('onepage.pub', () => {
           content: 'My dog has fleas.'
         }
       }
-      const res = await fetch(actor1.outbox, {
-        method: 'POST',
-        headers: {
+      const res = await request.post(localPath(actor1.outbox))
+        .set('Host', LOCAL_HOST)
+        .set({
           'Content-Type':
             'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
           Authorization: `Bearer ${token1}`
-        },
-        body: JSON.stringify(source)
-      })
-      created = await res.json()
+        })
+        .send(source)
+      created = res.body
       const deleteSource = {
         '@context': AS2_CONTEXT,
         type: 'Delete',
         object: created.object.id
       }
-      const deleteRes = await fetch(actor1.outbox, {
-        method: 'POST',
-        headers: {
+      const deleteRes = await request.post(localPath(actor1.outbox))
+        .set('Host', LOCAL_HOST)
+        .set({
           'Content-Type':
             'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
           Authorization: `Bearer ${token1}`
-        },
-        body: JSON.stringify(deleteSource)
-      })
-      deleted = await deleteRes.json()
+        })
+        .send(deleteSource)
+      deleted = deleteRes.body
     })
     it('has the same object id', async () => {
       assert.equal(created.object.id, deleted.object.id)
@@ -1501,11 +1595,11 @@ describe('onepage.pub', () => {
       assert.ok(deleted.object?.summaryMap?.en, 'No en in summaryMap')
     })
     it('can fetch the Tombstone', async () => {
-      const res = await fetch(deleted.object.id, {
-        headers: { Authorization: `Bearer ${token1}` }
-      })
+      const res = await request.get(localPath(deleted.object.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token1}` })
       assert.equal(410, res.status)
-      const fetched = await res.json()
+      const fetched = res.body
       assert.equal(deleted.object.id, fetched.id)
       assert.equal('Tombstone', fetched.type)
       assert.equal('Note', fetched.formerType)
@@ -1552,10 +1646,10 @@ describe('onepage.pub', () => {
       })
     })
     it('adds an object to a collection', async () => {
-      const res = await fetch(createdCollection.object.id, {
-        headers: { Authorization: `Bearer ${token1}` }
-      })
-      const fetched = await res.json()
+      const res = await request.get(localPath(createdCollection.object.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token1}` })
+      const fetched = res.body
       assert(fetched.items.some((item) => item.id === createdNote.object.id))
     })
   })
@@ -1619,17 +1713,17 @@ describe('onepage.pub', () => {
       })
     })
     it('removes an object from a collection', async () => {
-      const res = await fetch(createdCollection.object.id, {
-        headers: { Authorization: `Bearer ${token1}` }
-      })
-      const fetched = await res.json()
+      const res = await request.get(localPath(createdCollection.object.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token1}` })
+      const fetched = res.body
       assert(fetched.items.every((item) => item.id !== createdNote1.object.id))
     })
     it('leaves other objects in the collection', async () => {
-      const res = await fetch(createdCollection.object.id, {
-        headers: { Authorization: `Bearer ${token1}` }
-      })
-      const fetched = await res.json()
+      const res = await request.get(localPath(createdCollection.object.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token1}` })
+      const fetched = res.body
       assert(fetched.items.some((item) => item.id === createdNote2.object.id))
     })
   })
@@ -1664,30 +1758,38 @@ describe('onepage.pub', () => {
     })
 
     it("appears in the object's likes", async () => {
-      const note1 = await (await fetch(createdNote1.object.id)).json()
-      const likes = await (await fetch(note1.likes.id)).json()
-      const likesPage = await (await fetch(likes.first.id)).json()
+      const note1 = (await request.get(localPath(createdNote1.object.id))
+        .set('Host', LOCAL_HOST)).body
+      const likes = (await request.get(localPath(note1.likes.id))
+        .set('Host', LOCAL_HOST)).body
+      const likesPage = (await request.get(localPath(likes.first.id))
+        .set('Host', LOCAL_HOST)).body
       assert(
         likesPage.orderedItems.some((activity) => activity.id === liked.id)
       )
     })
 
     it("object's likes count is 1", async () => {
-      const note1 = await (await fetch(createdNote1.object.id)).json()
-      const likes = await (await fetch(note1.likes.id)).json()
+      const note1 = (await request.get(localPath(createdNote1.object.id))
+        .set('Host', LOCAL_HOST)).body
+      const likes = (await request.get(localPath(note1.likes.id))
+        .set('Host', LOCAL_HOST)).body
       assert.equal(likes.totalItems, 1)
     })
 
     it("appears in the liking actor's liked stream", async () => {
-      const likedStream = await (await fetch(actor2.liked)).json()
-      const likedPage = await (await fetch(likedStream.first.id)).json()
+      const likedStream = (await request.get(localPath(actor2.liked))
+        .set('Host', LOCAL_HOST)).body
+      const likedPage = (await request.get(localPath(likedStream.first.id))
+        .set('Host', LOCAL_HOST)).body
       assert(
         likedPage.orderedItems.some((obj) => obj.id === createdNote1.object.id)
       )
     })
 
     it("actor's liked count is 1", async () => {
-      const likedStream = await (await fetch(actor2.liked)).json()
+      const likedStream = (await request.get(localPath(actor2.liked))
+        .set('Host', LOCAL_HOST)).body
       assert.equal(likedStream.totalItems, 1)
     })
   })
@@ -1714,34 +1816,30 @@ describe('onepage.pub', () => {
     })
 
     it("other appears in the actor's blocked", async () => {
-      const blockedStream = await (
-        await fetch(actor1.blocked.id, {
-          headers: { Authorization: `Bearer ${token1}` }
-        })
-      ).json()
-      const blockedPage = await (
-        await fetch(blockedStream.first.id, {
-          headers: { Authorization: `Bearer ${token1}` }
-        })
-      ).json()
+      const blockedStream = (await request.get(localPath(actor1.blocked.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token1}` })).body
+      const blockedPage = (await request.get(localPath(blockedStream.first.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token1}` })).body
       assert(blockedPage.orderedItems.some((actor) => actor.id === actor2.id))
     })
 
     it("other does not appear in the actor's followers", async () => {
-      const followersStream = await (await fetch(actor1.followers)).json()
-      const followersPage = await (
-        await fetch(followersStream.first.id)
-      ).json()
+      const followersStream = (await request.get(localPath(actor1.followers))
+        .set('Host', LOCAL_HOST)).body
+      const followersPage = (await request.get(localPath(followersStream.first.id))
+        .set('Host', LOCAL_HOST)).body
       assert(
         followersPage.orderedItems.every((actor) => actor.id !== actor2.id)
       )
     })
 
     it("actor does not appear in the other's following", async () => {
-      const followingStream = await (await fetch(actor2.following)).json()
-      const followingPage = await (
-        await fetch(followingStream.first.id)
-      ).json()
+      const followingStream = (await request.get(localPath(actor2.following))
+        .set('Host', LOCAL_HOST)).body
+      const followingPage = (await request.get(localPath(followingStream.first.id))
+        .set('Host', LOCAL_HOST)).body
       assert(
         followingPage.orderedItems.every((actor) => actor.id !== actor1.id)
       )
@@ -1759,16 +1857,12 @@ describe('onepage.pub', () => {
           }
         }
       })
-      const inboxStream = await (
-        await fetch(actor1.inbox, {
-          headers: { Authorization: `Bearer ${token1}` }
-        })
-      ).json()
-      const inboxPage = await (
-        await fetch(inboxStream.first.id, {
-          headers: { Authorization: `Bearer ${token1}` }
-        })
-      ).json()
+      const inboxStream = (await request.get(localPath(actor1.inbox))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token1}` })).body
+      const inboxPage = (await request.get(localPath(inboxStream.first.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token1}` })).body
       assert(
         inboxPage.orderedItems.every((obj) => obj.id !== created.object.id)
       )
@@ -1786,34 +1880,33 @@ describe('onepage.pub', () => {
           }
         }
       })
-      const res = await fetch(actor2.outbox, {
-        method: 'POST',
-        headers: {
+      const res = await request.post(localPath(actor2.outbox))
+        .set('Host', LOCAL_HOST)
+        .set({
           Authorization: `Bearer ${token2}`,
           'Content-Type':
             'application/ld+json; profile="https://www.w3.org/ns/activitystreams"'
-        },
-        body: JSON.stringify({
+        })
+        .send({
           '@context': AS2_CONTEXT,
           to: PUBLIC,
           type: 'Like',
           object: created1.object.id
         })
-      })
       assert.strictEqual(res.status, 400)
     })
 
     it("other can't read actor profile", async () => {
-      const res = await fetch(actor1.id, {
-        headers: { Authorization: `Bearer ${token2}` }
-      })
+      const res = await request.get(localPath(actor1.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token2}` })
       assert.strictEqual(res.status, 403)
     })
 
     it("other can't read actor outbox", async () => {
-      const res = await fetch(actor1.outbox, {
-        headers: { Authorization: `Bearer ${token2}` }
-      })
+      const res = await request.get(localPath(actor1.outbox))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token2}` })
       assert.strictEqual(res.status, 403)
     })
 
@@ -1829,9 +1922,9 @@ describe('onepage.pub', () => {
           }
         }
       })
-      const res = await fetch(created.object.id, {
-        headers: { Authorization: `Bearer ${token2}` }
-      })
+      const res = await request.get(localPath(created.object.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token2}` })
       assert.strictEqual(res.status, 403)
     })
   })
@@ -1873,16 +1966,12 @@ describe('onepage.pub', () => {
     })
 
     it("reply appears in original's replies", async () => {
-      const repliesStream = await (
-        await fetch(createNote.object.replies.id, {
-          headers: { Authorization: `Bearer ${token1}` }
-        })
-      ).json()
-      const repliesPage = await (
-        await fetch(repliesStream.first.id, {
-          headers: { Authorization: `Bearer ${token1}` }
-        })
-      ).json()
+      const repliesStream = (await request.get(localPath(createNote.object.replies.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token1}` })).body
+      const repliesPage = (await request.get(localPath(repliesStream.first.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token1}` })).body
       assert(
         repliesPage.orderedItems.some(
           (reply) => reply.id === createReply.object.id
@@ -1922,16 +2011,12 @@ describe('onepage.pub', () => {
     })
 
     it("Announce appears in original's shares", async () => {
-      const sharesStream = await (
-        await fetch(createNote.object.shares.id, {
-          headers: { Authorization: `Bearer ${token1}` }
-        })
-      ).json()
-      const sharesPage = await (
-        await fetch(sharesStream.first.id, {
-          headers: { Authorization: `Bearer ${token1}` }
-        })
-      ).json()
+      const sharesStream = (await request.get(localPath(createNote.object.shares.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token1}` })).body
+      const sharesPage = (await request.get(localPath(sharesStream.first.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token1}` })).body
       assert(sharesPage.orderedItems.some((share) => share.id === announce.id))
     })
   })
@@ -1972,32 +2057,24 @@ describe('onepage.pub', () => {
     })
 
     it("object is not in actor's liked", async () => {
-      const likedStream = await (
-        await fetch(actor2.liked, {
-          headers: { Authorization: `Bearer ${token2}` }
-        })
-      ).json()
-      const likedPage = await (
-        await fetch(likedStream.first.id, {
-          headers: { Authorization: `Bearer ${token2}` }
-        })
-      ).json()
+      const likedStream = (await request.get(localPath(actor2.liked))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token2}` })).body
+      const likedPage = (await request.get(localPath(likedStream.first.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token2}` })).body
       assert(
         likedPage.orderedItems.every((obj) => obj.id !== createNote.object.id)
       )
     })
 
     it("like activity is not in object's likes", async () => {
-      const likesStream = await (
-        await fetch(createNote.object.likes.id, {
-          headers: { Authorization: `Bearer ${token1}` }
-        })
-      ).json()
-      const likesPage = await (
-        await fetch(likesStream.first.id, {
-          headers: { Authorization: `Bearer ${token1}` }
-        })
-      ).json()
+      const likesStream = (await request.get(localPath(createNote.object.likes.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token1}` })).body
+      const likesPage = (await request.get(localPath(likesStream.first.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token1}` })).body
       assert(likesPage.orderedItems.every((act) => act.id !== like.id))
     })
   })
@@ -2043,16 +2120,16 @@ describe('onepage.pub', () => {
     })
 
     it('other can fetch actor content', async () => {
-      const note = await fetch(createNote.object.id, {
-        headers: { Authorization: `Bearer ${token2}` }
-      })
+      const note = await request.get(localPath(createNote.object.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token2}` })
       assert(note.ok)
     })
 
     it('other can fetch actor profile', async () => {
-      const profile = await fetch(actor1.id, {
-        headers: { Authorization: `Bearer ${token2}` }
-      })
+      const profile = await request.get(localPath(actor1.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Authorization: `Bearer ${token2}` })
       assert(profile.ok)
     })
 
@@ -2131,7 +2208,7 @@ describe('onepage.pub', () => {
           }
         }
       })
-      await settle(REMOTE_PORT)
+      await settle()
       assert(!(await isInStream(actor1.inbox, createPublic, token1)))
     })
 
@@ -2147,7 +2224,7 @@ describe('onepage.pub', () => {
           }
         }
       })
-      await settle(REMOTE_PORT)
+      await settle()
       assert(!(await isInStream(actor1.inbox, createFollowersOnly, token1)))
     })
   })
@@ -2182,6 +2259,2139 @@ describe('onepage.pub', () => {
 
     it("actor is not in other's pendingFollowers", async () => {
       assert(!(await isInStream(actor2.pendingFollowers, follow, token2)))
+    })
+  })
+
+  describe('Undo Announce Activity', () => {
+    let actor1 = null
+    let token1 = null
+    let actor2 = null
+    let token2 = null
+    let createNote = null
+    let announce = null
+    before(async () => {
+      [actor1, token1] = await registerActor();
+      [actor2, token2] = await registerActor()
+      createNote = await doActivity(actor1, token1, {
+        '@context': AS2_CONTEXT,
+        to: [PUBLIC],
+        type: 'Create',
+        object: {
+          type: 'Note',
+          contentMap: {
+            en: 'Hello, world!'
+          }
+        }
+      })
+      await settle()
+      announce = await doActivity(actor2, token2, {
+        '@context': AS2_CONTEXT,
+        to: [PUBLIC],
+        type: 'Announce',
+        object: createNote.object.id
+      })
+      await settle()
+      await doActivity(actor2, token2, {
+        '@context': AS2_CONTEXT,
+        to: [PUBLIC],
+        type: 'Undo',
+        object: announce.id
+      })
+      await settle()
+    })
+
+    it('correct count of shares', async () => {
+      const shares = await getObject(createNote.object.shares.id, token1)
+      assert.equal(shares.totalItems, 0)
+    })
+
+    it('announce not in shares', async () => {
+      assert(!(await isInStream(createNote.object.shares, announce, token1)))
+    })
+  })
+
+  describe('Update profile', () => {
+    let actor1 = null
+    let token1 = null
+    let fetched = null
+    before(async () => {
+      [actor1, token1] = await registerActor()
+      await doActivity(actor1, token1, {
+        type: 'Update',
+        object: {
+          id: actor1.id,
+          name: 'Ephemeral Test Actor',
+          summaryMap: {
+            en: 'Hello, I am a test actor!'
+          }
+        }
+      })
+      fetched = await getObject(actor1.id, token1)
+    })
+
+    it('actor has new name', async () => {
+      assert.strictEqual(fetched.name, 'Ephemeral Test Actor')
+    })
+
+    it('actor has new summary', async () => {
+      assert.strictEqual(fetched.summaryMap?.en, 'Hello, I am a test actor!')
+    })
+  })
+
+  describe('Update profile with invalid data', () => {
+    let actor1 = null
+    let token1 = null
+    const invalidUpdate = (prop) => {
+      return {
+        type: 'Update',
+        object: {
+          id: actor1.id,
+          [prop]: 'INVALID'
+        }
+      }
+    }
+    before(async () => {
+      [actor1, token1] = await registerActor()
+    })
+
+    it('fails on setting inbox', async () => {
+      const status = await failActivity(actor1, token1, invalidUpdate('inbox'))
+      assert(status >= 400 && status <= 499)
+    })
+
+    it('fails on setting followers', async () => {
+      const status = await failActivity(
+        actor1,
+        token1,
+        invalidUpdate('followers')
+      )
+      assert(status >= 400 && status <= 499)
+    })
+
+    it('fails on setting following', async () => {
+      const status = await failActivity(
+        actor1,
+        token1,
+        invalidUpdate('following')
+      )
+      assert(status >= 400 && status <= 499)
+    })
+
+    it('fails on setting liked', async () => {
+      const status = await failActivity(actor1, token1, invalidUpdate('liked'))
+      assert(status >= 400 && status <= 499)
+    })
+
+    it('fails on setting blocked', async () => {
+      const status = await failActivity(
+        actor1,
+        token1,
+        invalidUpdate('blocked')
+      )
+      assert(status >= 400 && status <= 499)
+    })
+
+    it('fails on setting pendingFollowers', async () => {
+      const status = await failActivity(
+        actor1,
+        token1,
+        invalidUpdate('pendingFollowers')
+      )
+      assert(status >= 400 && status <= 499)
+    })
+
+    it('fails on setting pendingFollowing', async () => {
+      const status = await failActivity(
+        actor1,
+        token1,
+        invalidUpdate('pendingFollowing')
+      )
+      assert(status >= 400 && status <= 499)
+    })
+
+    it('fails on setting outbox', async () => {
+      const status = await failActivity(
+        actor1,
+        token1,
+        invalidUpdate('outbox')
+      )
+      assert(status >= 400 && status <= 499)
+    })
+  })
+
+  describe('Update profile with same data', () => {
+    let actor1 = null
+    let token1 = null
+    const duplicateUpdate = (prop) => {
+      return {
+        type: 'Update',
+        object: {
+          id: actor1.id,
+          [prop]: actor1[prop]
+        }
+      }
+    }
+    before(async () => {
+      [actor1, token1] = await registerActor()
+    })
+
+    it('succeeds on setting duplicate inbox', async () => {
+      let update = null
+      try {
+        update = await doActivity(actor1, token1, duplicateUpdate('inbox'))
+      } catch (e) {
+        assert(false)
+      }
+      assert.strictEqual(update.object?.inbox?.id, actor1.inbox)
+    })
+
+    it('succeeds on setting duplicate followers', async () => {
+      const update = await doActivity(
+        actor1,
+        token1,
+        duplicateUpdate('followers')
+      )
+      assert.strictEqual(update.object?.followers?.id, actor1.followers)
+    })
+
+    it('succeeds on setting duplicate following', async () => {
+      const update = await doActivity(
+        actor1,
+        token1,
+        duplicateUpdate('following')
+      )
+      assert.strictEqual(update.object?.following?.id, actor1.following)
+    })
+
+    it('succeeds on setting duplicate liked', async () => {
+      const update = await doActivity(actor1, token1, duplicateUpdate('liked'))
+      assert.strictEqual(update.object?.liked?.id, actor1.liked)
+    })
+
+    it('succeeds on setting duplicate blocked', async () => {
+      const update = await doActivity(
+        actor1,
+        token1,
+        duplicateUpdate('blocked')
+      )
+      assert.strictEqual(update.object?.blocked?.id, actor1.blocked?.id)
+    })
+
+    it('succeeds on setting duplicate pendingFollowers', async () => {
+      const update = await doActivity(
+        actor1,
+        token1,
+        duplicateUpdate('pendingFollowers')
+      )
+      assert.strictEqual(
+        update.object?.pendingFollowers?.id,
+        actor1.pendingFollowers?.id
+      )
+    })
+
+    it('succeeds on setting duplicate pendingFollowing', async () => {
+      const update = await doActivity(
+        actor1,
+        token1,
+        duplicateUpdate('pendingFollowing')
+      )
+      assert.strictEqual(
+        update.object?.pendingFollowing?.id,
+        actor1.pendingFollowing?.id
+      )
+    })
+
+    it('succeeds on setting duplicate outbox', async () => {
+      const update = await doActivity(
+        actor1,
+        token1,
+        duplicateUpdate('outbox')
+      )
+      assert.strictEqual(update.object?.outbox?.id, actor1.outbox)
+    })
+  })
+
+  describe('Login', () => {
+    let username = null
+    let password = null
+
+    before(async () => {
+      [username, , password] = await registerUser()
+    })
+
+    it('can get Login page', async () => {
+      const res = await request.get(localPath(`${LOCAL_ORIGIN}/login`))
+        .set('Host', LOCAL_HOST)
+      const body = res.text
+      assert.strictEqual(res.status, 200)
+      assert.strictEqual(
+        res.headers['content-type'],
+        'text/html; charset=utf-8'
+      )
+      assert(body.includes('<form'))
+      assert(body.includes('name="username"'))
+      assert(body.includes('name="password"'))
+      assert(body.includes('type="submit"'))
+    })
+
+    it('can log in a user', async () => {
+      const res = await request.post(localPath(`${LOCAL_ORIGIN}/login`))
+        .set('Host', LOCAL_HOST)
+        .set({ 'Content-Type': 'application/x-www-form-urlencoded' })
+        .send(querystring.stringify({
+          username,
+          password
+        }))
+        .redirects(0)
+      const body = res.text
+      assert.strictEqual(
+        res.status,
+        302,
+        `Bad status code ${res.status}: ${body}`
+      )
+      assert.ok(res.headers.location)
+      assert.ok(res.headers['set-cookie'])
+      const location = res.headers.location
+      const cookie = res.headers['set-cookie']
+      const res2 = await request.get(localPath(new URL(location, `${LOCAL_ORIGIN}/`)))
+        .set('Host', LOCAL_HOST)
+        .set({ Cookie: cookie })
+      const body2 = res2.text
+      assert.strictEqual(
+        res2.status,
+        200,
+        `Bad status code ${res2.status}: ${body2}`
+      )
+      assert(body2.includes('Logged in'))
+      assert(body2.includes(username))
+      assert(body2.match('<span class="token">.+?</span>'))
+    })
+  })
+
+  describe('Registration sets cookie', () => {
+    it('can get cookie from registration', async () => {
+      const username = 'testregcookie'
+      const password = 'testregcookiepass'
+      const reg = await request.post(localPath(`${LOCAL_ORIGIN}/register`))
+        .set('Host', LOCAL_HOST)
+        .set({ 'Content-Type': 'application/x-www-form-urlencoded' })
+        .send(querystring.stringify({
+          username,
+          password,
+          confirmation: password
+        }))
+      const text = reg.text
+      assert.strictEqual(
+        reg.status,
+        200,
+        `Bad status code ${reg.status}: ${text}`
+      )
+      const cookie = reg.headers['set-cookie']
+      assert.ok(cookie)
+      assert(cookie.some(value => value.includes('sid')))
+    })
+  })
+
+  describe('OAuth discovery by actor', () => {
+    let actor = null
+
+    before(async () => {
+      [actor] = await registerActor()
+    })
+
+    it('has an OAuth authorization endpoint', async () => {
+      assert.ok(actor.endpoints.oauthAuthorizationEndpoint)
+    })
+
+    it('has an OAuth token endpoint', async () => {
+      assert.ok(actor.endpoints.oauthTokenEndpoint)
+    })
+  })
+
+  describe('Cannot overwrite object properties', () => {
+    let actor = null
+    let token = null
+    let object = null
+    before(async () => {
+      [actor, token] = await registerActor()
+      const activity = await doActivity(actor, token, {
+        type: 'Create',
+        object: {
+          type: 'Note',
+          contentMap: {
+            en: 'Hello, World!'
+          }
+        }
+      })
+      object = activity.object
+    })
+
+    it('cannot change id', async () => {
+      assert(
+        await cantUpdate(actor, token, object, {
+          id: 'https://example.com/object/1'
+        })
+      )
+    })
+
+    it('cannot change replies', async () => {
+      assert(
+        await cantUpdate(actor, token, object, {
+          replies: 'https://example.com/collection/3'
+        })
+      )
+    })
+
+    it('cannot change likes', async () => {
+      assert(
+        await cantUpdate(actor, token, object, {
+          likes: 'https://example.com/collection/4'
+        })
+      )
+    })
+
+    it('cannot change shares', async () => {
+      assert(
+        await cantUpdate(actor, token, object, {
+          shares: 'https://example.com/collection/5'
+        })
+      )
+    })
+
+    it('cannot change published', async () => {
+      assert(
+        await cantUpdate(actor, token, object, {
+          published: '20230920T00:00:00Z'
+        })
+      )
+    })
+
+    it('cannot change updated', async () => {
+      assert(
+        await cantUpdate(actor, token, object, {
+          updated: '20230920T00:00:00Z'
+        })
+      )
+    })
+
+    it('cannot change attributedTo', async () => {
+      assert(
+        await cantUpdate(actor, token, object, {
+          attributedTo: 'https://example.com/user/3'
+        })
+      )
+    })
+  })
+
+  describe('Cannot overwrite collection properties', () => {
+    let actor = null
+    let token = null
+    let object = null
+    before(async () => {
+      [actor, token] = await registerActor()
+      object = actor.followers
+    })
+
+    it('cannot change first', async () => {
+      assert(
+        await cantUpdate(actor, token, object, {
+          first: 'https://example.com/object/1'
+        })
+      )
+    })
+
+    it('cannot change last', async () => {
+      assert(
+        await cantUpdate(actor, token, object, {
+          last: 'https://example.com/collection/3'
+        })
+      )
+    })
+
+    it('cannot change current', async () => {
+      assert(
+        await cantUpdate(actor, token, object, {
+          current: 'https://example.com/collection/4'
+        })
+      )
+    })
+
+    it('cannot change items', async () => {
+      assert(
+        await cantUpdate(actor, token, object, {
+          items: ['https://example.com/foo/bar']
+        })
+      )
+    })
+
+    it('cannot change orderedItems', async () => {
+      assert(
+        await cantUpdate(actor, token, object, {
+          orderedItems: ['https://example.com/foo/bar']
+        })
+      )
+    })
+
+    it('cannot change totalItems', async () => {
+      assert(await cantUpdate(actor, token, object, { totalItems: 69 }))
+    })
+  })
+
+  describe('Cannot overwrite collection page properties', () => {
+    let actor = null
+    let token = null
+    before(async () => {
+      [actor, token] = await registerActor()
+    })
+
+    it('cannot change next', async () => {
+      const coll = await getObject(actor.followers, token)
+      const object = await getObject(coll.first.id, token)
+      assert(
+        await cantUpdate(actor, token, object, {
+          next: 'https://example.com/object/1'
+        })
+      )
+    })
+
+    it('cannot change prev', async () => {
+      const coll = await getObject(actor.followers, token)
+      const object = await getObject(coll.first.id, token)
+      assert(
+        await cantUpdate(actor, token, object, {
+          prev: 'https://example.com/collection/3'
+        })
+      )
+    })
+
+    it('cannot change partOf', async () => {
+      const coll = await getObject(actor.followers, token)
+      const object = await getObject(coll.first.id, token)
+      assert(
+        await cantUpdate(actor, token, object, {
+          partOf: 'https://example.com/collection/25'
+        })
+      )
+    })
+
+    it('cannot change items', async () => {
+      const coll = await getObject(actor.followers, token)
+      const object = await getObject(coll.first.id, token)
+      assert(
+        await cantUpdate(actor, token, object, {
+          items: ['https://example.com/foo/bar']
+        })
+      )
+    })
+
+    it('cannot change orderedItems', async () => {
+      const coll = await getObject(actor.followers, token)
+      const object = await getObject(coll.first.id, token)
+      assert(
+        await cantUpdate(actor, token, object, {
+          orderedItems: ['https://example.com/foo/bar']
+        })
+      )
+    })
+
+    it('cannot change startIndex', async () => {
+      const coll = await getObject(actor.followers, token)
+      const object = await getObject(coll.first.id, token)
+      assert(await cantUpdate(actor, token, object, { startIndex: 50 }))
+    })
+  })
+
+  describe('Multiple activity types', () => {
+    let actor = null
+    let token = null
+    let activity = null
+    before(async () => {
+      [actor, token] = await registerActor()
+    })
+    it('can post an activity with multiple types', async () => {
+      activity = await doActivity(actor, token, {
+        '@context': [
+          AS2_CONTEXT,
+          {
+            Meditate: {
+              '@type': '@id'
+            }
+          }
+        ],
+        type: ['Meditate', 'IntransitiveActivity']
+      })
+      assert.ok(activity)
+    })
+    it('activity has multiple types', async () => {
+      assert(Array.isArray(activity.type))
+      assert(activity.type.includes('Meditate'))
+      assert(activity.type.includes('IntransitiveActivity'))
+    })
+    it('can fetch new activity', async () => {
+      const act2 = await getObject(activity.id, token)
+      assert(Array.isArray(act2.type))
+      assert(act2.type.includes('Meditate'))
+      assert(act2.type.includes('IntransitiveActivity'))
+    })
+  })
+
+  describe('Implicit create', () => {
+    let actor = null
+    let token = null
+    before(async () => {
+      [actor, token] = await registerActor()
+    })
+    it('known type is wrapped a Create activity', async () => {
+      const activity = await doActivity(actor, token, {
+        type: 'Note',
+        contentMap: {
+          en: 'Hello, World!'
+        }
+      })
+      assert.ok(activity.id)
+      assert.strictEqual(activity.type, 'Create')
+      assert.ok(activity.object)
+      assert.strictEqual(activity.object.type, 'Note')
+      assert.ok(activity.object.contentMap)
+      assert.strictEqual(activity.object.contentMap.en, 'Hello, World!')
+    })
+
+    it('extension type with known object type is wrapped', async () => {
+      const activity = await doActivity(actor, token, {
+        '@context': [
+          AS2_CONTEXT,
+          {
+            test: 'https://evanp.github.io/onepage.pub/test#',
+            Salute: {
+              '@id': 'test:Salute',
+              '@type': '@id'
+            }
+          }
+        ],
+        type: ['Salute', 'Note'],
+        contentMap: {
+          en: 'Hello, World!'
+        }
+      })
+      assert.ok(activity.id)
+      assert.strictEqual(activity.type, 'Create')
+      assert.ok(activity.object)
+      assert.ok(activity.object.type.includes('Note'))
+      assert.ok(activity.object.type.includes('Salute'))
+      assert.ok(activity.object.contentMap)
+      assert.strictEqual(activity.object.contentMap.en, 'Hello, World!')
+    })
+
+    it('extension type with known activity type is not wrapped', async () => {
+      const activity = await doActivity(actor, token, {
+        '@context': [
+          AS2_CONTEXT,
+          {
+            test: 'https://evanp.github.io/onepage.pub/test#',
+            Think: {
+              '@id': 'test:Think',
+              '@type': '@id'
+            }
+          }
+        ],
+        type: ['Think', 'IntransitiveActivity']
+      })
+      assert.ok(activity.id)
+      assert.ok(activity.type.includes('Think'))
+      assert.ok(activity.type.includes('IntransitiveActivity'))
+    })
+
+    it('extension type with ducktype properties is not wrapped', async () => {
+      const activity = await doActivity(actor, token, {
+        '@context': [
+          AS2_CONTEXT,
+          {
+            test: 'https://evanp.github.io/onepage.pub/test#',
+            Bake: {
+              '@id': 'test:Bake',
+              '@type': '@id'
+            },
+            Cake: {
+              '@id': 'test:Cake',
+              '@type': '@id'
+            }
+          }
+        ],
+        type: 'Bake',
+        object: {
+          type: 'Cake',
+          nameMap: {
+            en: 'A chocolate cake'
+          }
+        }
+      })
+      assert.ok(activity.id)
+      assert.ok(activity.type.includes('Bake'))
+      assert.ok(activity.type.includes('Activity'))
+    })
+
+    it('extension type without ducktype properties is wrapped', async () => {
+      const activity = await doActivity(actor, token, {
+        '@context': [
+          AS2_CONTEXT,
+          {
+            test: 'https://evanp.github.io/onepage.pub/test#',
+            Cake: {
+              '@id': 'test:Cake',
+              '@type': '@id'
+            }
+          }
+        ],
+        type: 'Cake',
+        nameMap: {
+          en: 'A chocolate cake'
+        }
+      })
+      assert.ok(activity.id)
+      assert.strictEqual(activity.type, 'Create')
+      assert.ok(activity.object.type.includes('Cake'))
+      assert.ok(activity.object.type.includes('Object'))
+    })
+
+    it('absent type without ducktype properties is wrapped', async () => {
+      const activity = await doActivity(actor, token, {
+        nameMap: {
+          en: 'A chocolate cake'
+        }
+      })
+      assert.ok(activity.id)
+      assert.strictEqual(activity.type, 'Create')
+      assert.strictEqual(activity.object.type, 'Object')
+      assert.strictEqual(activity.object.nameMap.en, 'A chocolate cake')
+    })
+
+    it('absent type with ducktype properties is not wrapped', async () => {
+      const createCollection = await doActivity(actor, token, {
+        type: 'Create',
+        object: {
+          type: 'Collection',
+          name: 'My Stuff'
+        }
+      })
+      const collectionId = createCollection.object.id
+      const activity = await doActivity(actor, token, {
+        target: collectionId
+      })
+      assert.ok(activity.id)
+      assert.strictEqual(activity.type, 'Activity')
+    })
+  })
+
+  describe('Invitation code', () => {
+    const CODE = 'icky-serving-18750'
+    let fixture
+
+    before(async () => {
+      fixture = await makeLocalApp({ OPP_INVITE_CODE: CODE })
+    })
+
+    after(async () => {
+      await fixture.close()
+    })
+
+    it('registration form has invitation code input', async () => {
+      const res = await fixture.request.get('/register')
+      const body = res.text
+      assert(body.includes('name="invitecode"'))
+    })
+
+    it('registration without an invitation code fails', async () => {
+      const username = 'testusernocode1'
+      const password = 'testpasswordnocode1'
+      const res = await fixture.request.post('/register')
+        .type('form')
+        .send({
+          username,
+          password,
+          confirmation: password
+        })
+      const body = res.text
+      assert.strictEqual(
+        res.status,
+        400,
+        `Bad status code ${res.status}: ${body}`
+      )
+    })
+
+    it('registration with wrong invitation code fails', async () => {
+      const username = 'testuserbadcode1'
+      const password = 'testpasswordbadcode1'
+      const res = await fixture.request.post('/register')
+        .type('form')
+        .send({
+          username,
+          password,
+          confirmation: password,
+          invitecode: 'bad-code-11111'
+        })
+      const body = res.text
+      assert.strictEqual(
+        res.status,
+        400,
+        `Bad status code ${res.status}: ${body}`
+      )
+    })
+
+    it('registration with correct invitation code succeeds', async () => {
+      const username = 'testusergoodcode1'
+      const password = 'testpasswordgoodcode1'
+      const res = await fixture.request.post('/register')
+        .type('form')
+        .send({
+          username,
+          password,
+          confirmation: password,
+          invitecode: CODE
+        })
+      const body = res.text
+      assert.strictEqual(
+        res.status,
+        200,
+        `Bad status code ${res.status}: ${body}`
+      )
+      assert.strictEqual(
+        res.headers['content-type'],
+        'text/html; charset=utf-8'
+      )
+      assert(body.includes('Registered'))
+      assert(body.includes(username))
+      assert(body.match('<span class="token">.+?</span>'))
+    })
+  })
+
+  describe('Proxy mode', () => {
+    let fixture
+
+    before(async () => {
+      fixture = await makeLocalApp({ OPP_ORIGIN: 'https://social.example' })
+    })
+
+    after(async () => {
+      await fixture.close()
+    })
+
+    it('responds to HTTP requests', async () => {
+      const res = await fixture.request.get('/')
+      assert.strictEqual(res.status, 200)
+    })
+
+    it('uses origin URLs for server ID', async () => {
+      const res = await fixture.request.get('/')
+        .set('Accept', 'application/activity+json')
+      const json = res.body
+      assert.strictEqual(json.id, 'https://social.example/')
+    })
+
+    it('can register a user', async () => {
+      const username = 'proxyuser1'
+      const password = 'proxypassword1'
+      const reg = await fixture.request.post('/register')
+        .type('form')
+        .send({
+          username,
+          password,
+          confirmation: password
+        })
+      const text = reg.text
+      assert.ok(text.match(/<span class="token">(.*?)<\/span>/))
+      assert.ok(reg.headers['set-cookie'])
+    })
+
+    it('readiness endpoint works', async () => {
+      const res = await fixture.request.get('/ready')
+      assert.strictEqual(res.status, 200)
+    })
+
+    it('liveness endpoint works', async () => {
+      const res = await fixture.request.get('/live')
+      assert.strictEqual(res.status, 200)
+    })
+  })
+
+  describe('Version in footer', () => {
+    it('version in main page footer', async () => {
+      const res = await request.get(localPath(`${LOCAL_ORIGIN}/`))
+        .set('Host', LOCAL_HOST)
+      const body = res.text
+      assert.match(body, /<span class="version">.+?<\/span>/)
+    })
+
+    it('version in registration page footer', async () => {
+      const res = await request.get(localPath(`${LOCAL_ORIGIN}/register`))
+        .set('Host', LOCAL_HOST)
+      const body = res.text
+      assert.match(body, /<span class="version">.+?<\/span>/)
+    })
+
+    it('version in login page footer', async () => {
+      const res = await request.get(localPath(`${LOCAL_ORIGIN}/login`))
+        .set('Host', LOCAL_HOST)
+      const body = res.text
+      assert.match(body, /<span class="version">.+?<\/span>/)
+    })
+  })
+
+  describe('Upload files', () => {
+    let actor = null
+    let token = null
+    let implicitCreate = null
+    let explicitCreate = null
+    let token2 = null
+
+    before(async () => {
+      [actor, token] = await registerActor();
+      [, token2] = await registerActor()
+    })
+
+    it('has an uploadMedia endpoint', async () => {
+      assert.ok(actor.endpoints.uploadMedia)
+    })
+
+    it('can upload a file with implicit Create', async () => {
+      const jsonPayload = JSON.stringify({
+        to: [actor.followers],
+        type: 'Image',
+        name: 'test.png',
+        summaryMap: { en: 'An image with the word "test"' }
+      })
+      const res = await request.post(localPath(actor.endpoints.uploadMedia))
+        .set('Authorization', `Bearer ${token}`)
+        .attach('object', Buffer.from(jsonPayload), {
+          filename: 'object.json',
+          contentType: 'application/activity+json'
+        })
+        .attach('file', 'test.png')
+      assert.ok(
+        res.status >= 200 && res.status < 300,
+        `Bad status ${res.status}: ${res.text}`
+      )
+      implicitCreate = res.headers.location
+      assert.ok(implicitCreate)
+    })
+
+    it('can upload a file with explicit Create', async () => {
+      const jsonPayload = JSON.stringify({
+        type: 'Create',
+        to: [actor.followers],
+        object: {
+          type: 'Image',
+          name: 'test.png',
+          summaryMap: { en: 'An image with the word "test"' }
+        }
+      })
+      const res = await request.post(localPath(actor.endpoints.uploadMedia))
+        .set('Authorization', `Bearer ${token}`)
+        .attach('object', Buffer.from(jsonPayload), {
+          filename: 'object.json',
+          contentType: 'application/activity+json'
+        })
+        .attach('file', 'test.png')
+      assert.ok(
+        res.status >= 200 && res.status < 300,
+        `Bad status ${res.status}: ${res.text}`
+      )
+      explicitCreate = res.headers.location
+      assert.ok(explicitCreate)
+    })
+
+    it('can find the implicit Create in the outbox', async () => {
+      assert.ok(implicitCreate)
+      assert.ok(await isInStream(actor.outbox, implicitCreate, token))
+    })
+
+    it('can find the explicit Create in the outbox', async () => {
+      assert.ok(explicitCreate)
+      assert.ok(await isInStream(actor.outbox, explicitCreate, token))
+    })
+
+    it('can get the implicitly created file', async () => {
+      assert.ok(implicitCreate)
+      const act = await getObject(implicitCreate, token)
+      assert.strictEqual(typeof act.object.url, 'object')
+      assert.strictEqual(typeof act.object.url.href, 'string')
+      const res = await request.get(localPath(act.object.url.href))
+        .set('Authorization', `Bearer ${token}`)
+      assert.ok(
+        res.status >= 200 && res.status < 300,
+        `Bad status ${res.status}`
+      )
+      assert.ok(Buffer.isBuffer(res.body))
+      assert.ok(res.body.byteLength > 0)
+    })
+
+    it('can get the explicitly created file', async () => {
+      assert.ok(explicitCreate)
+      const act = await getObject(explicitCreate, token)
+      assert.strictEqual(typeof act.object.url, 'object')
+      assert.strictEqual(typeof act.object.url.href, 'string')
+      const res = await request.get(localPath(act.object.url.href))
+        .set('Authorization', `Bearer ${token}`)
+      assert.ok(
+        res.status >= 200 && res.status < 300,
+        `Bad status ${res.status}`
+      )
+      assert.ok(Buffer.isBuffer(res.body))
+      assert.ok(res.body.byteLength > 0)
+    })
+
+    it("can't get the file without a token", async () => {
+      assert.ok(implicitCreate)
+      const act = await getObject(implicitCreate, token)
+      assert.strictEqual(typeof act.object.url, 'object')
+      assert.strictEqual(typeof act.object.url.href, 'string')
+      const res = await request.get(localPath(act.object.url.href))
+      assert.strictEqual(res.status, 401)
+    })
+
+    it("can't get the file with an unauthorized token", async () => {
+      assert.ok(implicitCreate)
+      const act = await getObject(implicitCreate, token)
+      assert.strictEqual(typeof act.object.url, 'object')
+      assert.strictEqual(typeof act.object.url.href, 'string')
+      const res = await request.get(localPath(act.object.url.href))
+        .set('Authorization', `Bearer ${token2}`)
+      assert.strictEqual(res.status, 403)
+    })
+  })
+
+  describe('Create a collection', () => {
+    let actor = null
+    let token = null
+    let note1 = null
+    let note2 = null
+    let withItems = null
+    let noItems = null
+
+    before(async () => {
+      [actor, token] = await registerActor()
+      const createNote = await doActivity(actor, token, {
+        type: 'Create',
+        to: [PUBLIC],
+        object: {
+          type: 'Note',
+          contentMap: {
+            en: 'Hello, World!'
+          }
+        }
+      })
+      note1 = createNote.object
+      const createNote2 = await doActivity(actor, token, {
+        type: 'Create',
+        to: [PUBLIC],
+        object: {
+          type: 'Note',
+          contentMap: {
+            en: 'Hello, World, again!'
+          }
+        }
+      })
+      note2 = createNote2.object
+      withItems = (
+        await doActivity(actor, token, {
+          type: 'Create',
+          to: [PUBLIC],
+          object: {
+            type: 'Collection',
+            items: [note1.id]
+          }
+        })
+      ).object
+      noItems = (
+        await doActivity(actor, token, {
+          type: 'Create',
+          to: [PUBLIC],
+          object: {
+            type: 'Collection'
+          }
+        })
+      ).object
+    })
+
+    it('can get a collection with items', async () => {
+      const collection = await getObject(withItems.id, token)
+      assert.ok(collection.items)
+      assert.strictEqual(collection.items.length, 1)
+      assert.strictEqual(collection.items[0].id, note1.id)
+    })
+
+    it('can get a collection without items', async () => {
+      const collection = await getObject(noItems.id, token)
+      assert.ok(collection)
+      assert.ok(collection.first)
+      const collectionPage = await getObject(collection.first.id, token)
+      assert.ok(collectionPage)
+      assert.ok(collectionPage.items)
+      assert.strictEqual(collectionPage.items.length, 0)
+    })
+
+    it('can add an item to an initialized collection', async () => {
+      await doActivity(actor, token, {
+        type: 'Add',
+        object: note2.id,
+        target: withItems.id
+      })
+      assert.ok(await isInStream(withItems, note2, token))
+    })
+
+    it('can remove an item from an initialized collection', async () => {
+      await doActivity(actor, token, {
+        type: 'Remove',
+        object: note2.id,
+        target: withItems.id
+      })
+      assert.ok(!(await isInStream(withItems, note2, token)))
+    })
+
+    it('can add an item to an uninitialized collection', async () => {
+      await doActivity(actor, token, {
+        type: 'Add',
+        object: note2.id,
+        target: noItems.id
+      })
+      assert.ok(await isInStream(noItems, note2, token))
+    })
+
+    it('can remove an item from an uninitialized collection', async () => {
+      await doActivity(actor, token, {
+        type: 'Remove',
+        object: note2.id,
+        target: noItems.id
+      })
+      assert.ok(!(await isInStream(noItems, note2, token)))
+    })
+  })
+
+  describe('Inbox overflow', () => {
+    let actor1 = null
+    let token1 = null
+    let actor2 = null
+    let token2 = null
+    let firstAct = null
+    let lastAct = null
+    before(async () => {
+      [actor1, token1] = await registerActor();
+      [actor2, token2] = await registerActor()
+      firstAct = await doActivity(actor2, token2, {
+        to: [actor1.id],
+        type: 'Create',
+        object: {
+          type: 'Note',
+          contentMap: {
+            en: `Hello, ${actor1.name}! first`
+          }
+        }
+      })
+      await settle()
+      for (let i = 0; i < 23; i++) {
+        await doActivity(actor2, token2, {
+          to: [actor1.id],
+          type: 'Create',
+          object: {
+            type: 'Note',
+            contentMap: {
+              en: `Hello, ${actor1.name}! ${i}`
+            }
+          }
+        })
+      }
+      await settle()
+      lastAct = await doActivity(actor2, token2, {
+        to: [actor1.id],
+        type: 'Create',
+        object: {
+          type: 'Note',
+          contentMap: {
+            en: `Hello, ${actor1.name}! last`
+          }
+        }
+      })
+      await settle()
+    })
+    it('actor has items in the inbox', async () => {
+      const inbox = await getObject(actor1.inbox, token1)
+      assert.strictEqual(inbox.totalItems, 25)
+    })
+    it('first page in the inbox has members', async () => {
+      const inbox = await getObject(actor1.inbox, token1)
+      const firstPage = await getObject(inbox.first.id, token1)
+      assert.ok(firstPage.orderedItems)
+      assert.strictEqual(firstPage.orderedItems.length, 5)
+    })
+    it('last page in the inbox has members', async () => {
+      const inbox = await getObject(actor1.inbox, token1)
+      const lastPage = await getObject(inbox.last.id, token1)
+      assert.ok(lastPage.orderedItems)
+      assert.strictEqual(lastPage.orderedItems.length, 20)
+      assert.strictEqual(lastPage.orderedItems[19].id, firstAct.id)
+    })
+    it('first activity is in the inbox', async () => {
+      assert.ok(await isInStream(actor1.inbox, firstAct, token1))
+    })
+    it('last activity is in the inbox', async () => {
+      assert.ok(await isInStream(actor1.inbox, lastAct, token1))
+    })
+  })
+
+  describe('Create copies addressees to object', () => {
+    let actor1 = null
+    let token1 = null
+    let note = null
+
+    before(async () => {
+      [actor1, token1] = await registerActor()
+      const create = await doActivity(actor1, token1, {
+        to: [PUBLIC],
+        type: 'Create',
+        object: {
+          type: 'Note',
+          contentMap: {
+            en: 'Hello, World!'
+          }
+        }
+      })
+      note = create.object
+      await settle()
+    })
+
+    it('note has addressees', async () => {
+      assert.ok(note.to)
+      assert.strictEqual(note.to.length, 1)
+      assert.strictEqual(idOf(note.to[0]), PUBLIC)
+    })
+
+    it('retrieved has addressees', async () => {
+      const retrieved = await getObject(note.id, token1)
+      assert.ok(retrieved.to)
+      assert.strictEqual(retrieved.to.length, 1)
+      assert.strictEqual(idOf(retrieved.to[0]), PUBLIC)
+    })
+  })
+
+  describe('Create copies addressees from object', () => {
+    let actor1 = null
+    let token1 = null
+    let create = null
+
+    before(async () => {
+      [actor1, token1] = await registerActor()
+      create = await doActivity(actor1, token1, {
+        type: 'Create',
+        object: {
+          to: [PUBLIC],
+          type: 'Note',
+          contentMap: {
+            en: 'Hello, World!'
+          }
+        }
+      })
+      await settle()
+    })
+
+    it('create has addressees', async () => {
+      assert.ok(create.to)
+      assert.strictEqual(create.to.length, 1)
+      assert.strictEqual(idOf(create.to[0]), PUBLIC)
+    })
+
+    it('retrieved has addressees', async () => {
+      const retrieved = await getObject(create.id, token1)
+      assert.ok(retrieved.to)
+      assert.strictEqual(retrieved.to.length, 1)
+      assert.strictEqual(idOf(retrieved.to[0]), PUBLIC)
+    })
+  })
+
+  describe('Root object public key', () => {
+    it('Root object has a valid key', async () => {
+      const id = `${LOCAL_ORIGIN}/`
+      const res = await request.get(localPath(`${LOCAL_ORIGIN}/`))
+        .set('Host', LOCAL_HOST)
+        .set({
+          Accept:
+            'application/activity+json,application/ld+json,application/json'
+        })
+      const obj = res.body
+      assert(res.ok)
+      assert(obj.publicKey)
+      assert.strictEqual(typeof obj.publicKey, 'object')
+      assert.strictEqual(typeof obj.publicKey.id, 'string')
+      assert.strictEqual(typeof obj.publicKey.type, 'string')
+      assert.strictEqual(obj.publicKey.type, 'CryptographicKey')
+      assert.strictEqual(typeof obj.publicKey.owner, 'string')
+      assert.strictEqual(obj.publicKey.owner, id)
+      assert.strictEqual(typeof obj.publicKey.publicKeyPem, 'string')
+      assert.match(obj.publicKey.publicKeyPem, /^-----BEGIN PUBLIC KEY-----/)
+    })
+    it('Root object key can be retrieved', async () => {
+      const id = `${LOCAL_ORIGIN}/`
+      const res = await request.get(localPath(id))
+        .set('Host', LOCAL_HOST)
+        .set({
+          Accept:
+            'application/activity+json,application/ld+json,application/json'
+        })
+      assert(res.ok)
+      const obj = res.body
+      assert(obj.publicKey)
+      assert(obj.publicKey.id)
+      const keyId = obj.publicKey.id
+      const keyRes = await request.get(localPath(keyId))
+        .set('Host', LOCAL_HOST)
+        .set({
+          Accept:
+            'application/activity+json,application/ld+json,application/json'
+        })
+      assert(keyRes.ok)
+      const keyObj = keyRes.body
+      assert.strictEqual(typeof keyObj, 'object')
+      assert.strictEqual(typeof keyObj.id, 'string')
+      assert.strictEqual(keyObj.id, keyId)
+      assert.strictEqual(typeof keyObj.type, 'string')
+      assert.strictEqual(keyObj.type, 'CryptographicKey')
+      assert.strictEqual(typeof keyObj.owner, 'string')
+      assert.strictEqual(keyObj.owner, id)
+      assert.strictEqual(typeof keyObj.publicKeyPem, 'string')
+      assert.match(keyObj.publicKeyPem, /^-----BEGIN PUBLIC KEY-----/)
+    })
+  })
+
+  describe('Actor has webfinger property', () => {
+    let actor1 = null
+    before(async () => {
+      [actor1] = await registerActor()
+    })
+    it('Actor has webfinger property', async () => {
+      const obj = await getObject(actor1.id)
+      assert.strictEqual(typeof obj, 'object')
+      assert('@context' in obj)
+      assert(Array.isArray(obj['@context']))
+      assert(
+        obj['@context'].includes(
+          'https://purl.archive.org/socialweb/webfinger'
+        )
+      )
+      assert('webfinger' in obj)
+      assert.strictEqual(typeof obj.webfinger, 'string')
+      assert.strictEqual(
+        obj.webfinger,
+        `${actor1.preferredUsername}@${LOCAL_HOST}`
+      )
+    })
+  })
+
+  describe('Actor has miscellany context', () => {
+    let actor1 = null
+    before(async () => {
+      [actor1] = await registerActor()
+    })
+    it('Actor has miscellany context', async () => {
+      const obj = await getObject(actor1.id)
+      assert.strictEqual(typeof obj, 'object')
+      assert('@context' in obj)
+      assert(Array.isArray(obj['@context']))
+      assert(
+        obj['@context'].includes(
+          'https://purl.archive.org/socialweb/miscellany'
+        )
+      )
+    })
+  })
+
+  describe('Actor has CORS headers', () => {
+    let actor1 = null
+    before(async () => {
+      [actor1] = await registerActor()
+    })
+    it('Actor has CORS headers', async () => {
+      const headers = {
+        accept: 'application/activity+json'
+      }
+      const res = await request.get(localPath(actor1.id))
+        .set('Host', LOCAL_HOST)
+        .set(headers)
+      assert.strictEqual(200, res.status)
+      assert.strictEqual(res.headers['access-control-allow-origin'], '*')
+    })
+  })
+
+  describe('@context is first property', () => {
+    let actor1 = null
+    before(async () => {
+      [actor1] = await registerActor()
+    })
+    it('@context is first property', async () => {
+      const headers = {
+        accept: 'application/activity+json'
+      }
+      const res = await request.get(localPath(actor1.id))
+        .set('Host', LOCAL_HOST)
+        .set(headers)
+      assert.strictEqual(200, res.status)
+      const output = res.text
+      assert.match(output, /^{\s*"@context":/)
+    })
+  })
+
+  describe('User collections have correct addressees', () => {
+    let actor1 = null
+    let token1 = null
+    let token2 = null
+    let outbox = null
+    before(async () => {
+      [actor1, token1] = await registerActor();
+      [, token2] = await registerActor()
+      for (let i = 0; i < 23; i++) {
+        await doActivity(actor1, token1, {
+          to: [PUBLIC],
+          type: 'Create',
+          object: {
+            type: 'Note',
+            contentMap: {
+              en: `Hello, World! (iteration ${i})`
+            }
+          }
+        })
+      }
+      await settle()
+    })
+    it('Collection has correct addressees', async () => {
+      outbox = await getObject(actor1.outbox, token1)
+      assert.strictEqual(outbox.to.length, 1)
+      assert.strictEqual(idOf(outbox.to[0]), PUBLIC)
+    })
+    it('First collection page has correct addressees', async () => {
+      const firstPage = await getObject(outbox.first.id, token1)
+      assert.strictEqual(firstPage.to.length, 1)
+      assert.strictEqual(idOf(firstPage.to[0]), PUBLIC)
+    })
+    it('Last collection page has correct addressees', async () => {
+      const firstPage = await getObject(outbox.last.id, token1)
+      assert.strictEqual(firstPage.to.length, 1)
+      assert.strictEqual(idOf(firstPage.to[0]), PUBLIC)
+    })
+    it('Other actor can get outbox', async () => {
+      const outbox = await getObject(actor1.outbox, token2)
+      assert.strictEqual(outbox.totalItems, 23)
+    })
+    it('Other actor can get first outbox page', async () => {
+      const outbox = await getObject(actor1.outbox, token2)
+      const firstPage = await getObject(outbox.first.id, token2)
+      assert.ok(firstPage)
+    })
+    it('Other actor can get last outbox page', async () => {
+      const outbox = await getObject(actor1.outbox, token2)
+      const lastPage = await getObject(outbox.last.id, token2)
+      assert.ok(lastPage)
+    })
+    it('Unauthenticated user can get outbox', async () => {
+      const outbox = await getObject(actor1.outbox)
+      assert.strictEqual(outbox.totalItems, 23)
+    })
+    it('Unauthenticated user can get first outbox page', async () => {
+      const outbox = await getObject(actor1.outbox)
+      const firstPage = await getObject(outbox.first.id)
+      assert.ok(firstPage)
+    })
+    it('Unauthenticated user can get last outbox page', async () => {
+      const outbox = await getObject(actor1.outbox)
+      const lastPage = await getObject(outbox.last.id)
+      assert.ok(lastPage)
+    })
+  })
+
+  describe('CORS headers for HEAD', async () => {
+    let actor1 = null
+    before(async () => {
+      [actor1] = await registerActor()
+      await settle()
+    })
+    it('HEAD request has liberal CORS headers', async () => {
+      const res = await request.head(localPath(actor1.id))
+        .set('Host', LOCAL_HOST)
+      assert.ok(res.ok)
+      assert.strictEqual(res.status, 200)
+      assert.ok(res.headers['access-control-allow-origin'])
+      assert.strictEqual(res.headers['access-control-allow-origin'], '*')
+    })
+  })
+
+  describe('Webfinger for server', async () => {
+    it('handles Webfinger requests for the server', async () => {
+      const wf = `acct:${LOCAL_HOST}@${LOCAL_HOST}`
+      const res = await request.get(localPath(`${LOCAL_ORIGIN}/.well-known/webfinger?resource=${wf}`))
+        .set('Host', LOCAL_HOST)
+      assert.strictEqual(res.status, 200)
+      assert.strictEqual(
+        res.headers['content-type'],
+        'application/jrd+json; charset=utf-8'
+      )
+      const obj = res.body
+      assert.strictEqual(obj.subject, wf)
+      assert.strictEqual(obj.links[0].rel, 'self')
+      assert.strictEqual(obj.links[0].type, 'application/activity+json')
+      assert.strictEqual(obj.links[0].href, `${LOCAL_ORIGIN}/`)
+    })
+  })
+
+  describe('Webfinger for actor ids', () => {
+    let actor = null
+    before(async () => {
+      [actor] = await registerActor()
+    })
+    it('can get information about a user', async () => {
+      const res = await request.get(localPath(`${LOCAL_ORIGIN}/.well-known/webfinger?resource=${actor.id}`))
+        .set('Host', LOCAL_HOST)
+      assert.strictEqual(res.status, 200)
+      assert.strictEqual(
+        res.headers['content-type'],
+        'application/jrd+json; charset=utf-8'
+      )
+      const obj = res.body
+      assert.strictEqual(
+        obj.subject,
+        `acct:${actor.preferredUsername}@${LOCAL_HOST}`
+      )
+      assert.strictEqual(obj.links[0].rel, 'self')
+      assert.strictEqual(obj.links[0].type, 'application/activity+json')
+      assert(
+        obj.links[0].href = actor.id
+      )
+    })
+  })
+
+  describe('Cache bad fetches', async () => {
+    let actor1
+    let token1
+    const badId = `http://localhost:${BAD_PORT}/object/znpNn5glv8_x8gCQ1iRXq`
+    before(async () => {
+      [actor1, token1] = await registerActor()
+    })
+    it('fails for a bad id', async () => {
+      const results = await getProxy(badId, actor1, token1)
+      assert.ok(!results)
+    })
+    it('fails again for the same id', async () => {
+      const results = await getProxy(badId, actor1, token1)
+      assert.ok(!results)
+    })
+  })
+
+  describe('Problem details for errors', async () => {
+    it('returns problem details for a missing route', async () => {
+      const url = `${LOCAL_ORIGIN}/foo/bar/baz`
+      const res = await request.get(localPath(url))
+        .set('Host', LOCAL_HOST)
+      assert.strictEqual(res.status, 404)
+      const contentType = res.headers['content-type'].split(';')[0].trim()
+      assert.strictEqual(contentType, 'application/problem+json')
+      const body = res.body
+      assert.ok(body)
+      assert.strictEqual(typeof body, 'object')
+      assert.notEqual(body, null)
+      assert.strictEqual(body.type, 'about:blank')
+      assert.strictEqual(body.title, 'Not Found')
+      assert.strictEqual(body.status, 404)
+      assert.ok(body.detail)
+      assert.ok(!body.instance)
+    })
+    it('returns problem details for a failed object lookup', async () => {
+      const url = `${LOCAL_ORIGIN}/note/doesnotexist`
+      const res = await request.get(localPath(url))
+        .set('Host', LOCAL_HOST)
+      assert.strictEqual(res.status, 404)
+      const contentType = res.headers['content-type'].split(';')[0].trim()
+      assert.strictEqual(contentType, 'application/problem+json')
+      const body = res.body
+      assert.ok(body)
+      assert.strictEqual(typeof body, 'object')
+      assert.notEqual(body, null)
+      assert.strictEqual(body.type, 'about:blank')
+      assert.strictEqual(body.title, 'Not Found')
+      assert.strictEqual(body.status, 404)
+      assert.ok(body.detail)
+      assert.ok(!body.instance)
+    })
+  })
+
+  describe('OAuth discovery endpoint', async () => {
+    it('returns an OAuth discovery document', async () => {
+      const url = `${LOCAL_ORIGIN}/.well-known/oauth-authorization-server`
+      const res = await request.get(localPath(url))
+        .set('Host', LOCAL_HOST)
+      assert.strictEqual(res.status, 200)
+      const contentType = res.headers['content-type'].split(';')[0].trim()
+      assert.strictEqual(contentType, 'application/json')
+      const body = res.body
+      assert.ok(body)
+      assert.strictEqual(typeof body, 'object')
+      assert.notEqual(body, null)
+      assert.strictEqual(body.issuer, `${LOCAL_ORIGIN}`)
+      assert.strictEqual(
+        body.authorization_endpoint,
+        `${LOCAL_ORIGIN}/endpoint/oauth/authorize`
+      )
+      assert.strictEqual(
+        body.token_endpoint,
+        `${LOCAL_ORIGIN}/endpoint/oauth/token`
+      )
+      assert.ok(Array.isArray(body.scopes_supported))
+      assert.ok(body.scopes_supported.includes('read'))
+      assert.ok(body.scopes_supported.includes('write'))
+      assert.ok(Array.isArray(body.response_types_supported))
+      assert.ok(body.response_types_supported.includes('code'))
+      assert.ok(Array.isArray(body.grant_types_supported))
+      assert.ok(body.grant_types_supported.includes('authorization_code'))
+      assert.ok(body.grant_types_supported.includes('refresh_token'))
+      assert.ok(Array.isArray(body.code_challenge_methods_supported))
+      assert.ok(body.code_challenge_methods_supported.includes('S256'))
+      assert.ok(Array.isArray(body.token_endpoint_auth_methods_supported))
+      assert.ok(body.token_endpoint_auth_methods_supported.includes('none'))
+    })
+  })
+
+  describe('OAuth client registration endpoint', async () => {
+    let clientId = null
+    it(
+      'has client registration endpoint in OAuth discovery document',
+      async () => {
+        const url = `${LOCAL_ORIGIN}/.well-known/oauth-authorization-server`
+        const res = await request.get(localPath(url))
+          .set('Host', LOCAL_HOST)
+        assert.strictEqual(res.status, 200)
+        const contentType = res.headers['content-type'].split(';')[0].trim()
+        assert.strictEqual(contentType, 'application/json')
+        const body = res.body
+        assert.ok(body)
+        assert.strictEqual(typeof body, 'object')
+        assert.notEqual(body, null)
+        assert.strictEqual(
+          body.registration_endpoint,
+          `${LOCAL_ORIGIN}/endpoint/oauth/registration`
+        )
+      }
+    )
+    it('can register a new OAuth client', async () => {
+      const url = `${LOCAL_ORIGIN}/endpoint/oauth/registration`
+      const args = {
+        redirect_uris: [REDIRECT_URI],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        scope: ['read', 'write'],
+        client_name: defaultClient.nameMap.en,
+        token_endpoint_auth_method: 'none',
+        software_id: SOFTWARE_ID,
+        software_version: SOFTWARE_VERSION
+      }
+      const res = await request.post(localPath(url))
+        .set('Host', LOCAL_HOST)
+        .set({
+          'Content-Type': 'application/json',
+          Accept: 'application/json'
+        })
+        .send(args)
+      const bodyText = res.text
+      assert.strictEqual(res.status, 201, `Error registering client: ${bodyText}`)
+      const contentType = res.headers['content-type'].split(';')[0].trim()
+      assert.strictEqual(contentType, 'application/json')
+      const body = JSON.parse(bodyText)
+      assert.ok(body.client_id)
+      assert.doesNotThrow(() => URL.parse(body.client_id))
+      clientId = body.client_id
+    })
+    it('returns an Application ActivityPub id', async () => {
+      assert.ok(clientId)
+      const res = await request.get(localPath(clientId))
+        .set('Host', LOCAL_HOST)
+        .set({
+          Accept: AS2_MEDIA_TYPE
+        })
+      assert.strictEqual(res.status, 200)
+      const body = res.body
+      assert.strictEqual(body.id, clientId)
+      assert.strictEqual(body.name, defaultClient.nameMap.en)
+      assert.strictEqual(body.redirectURI, REDIRECT_URI)
+    })
+  })
+
+  describe('ActivityPub universal client ID', async () => {
+    let actor = null
+    before(async () => {
+      [actor] = await registerActor()
+    })
+    it(
+      'has ActivityPub universal client ID flag in OAuth discovery document',
+      async () => {
+        const url = `${LOCAL_ORIGIN}/.well-known/oauth-authorization-server`
+        const res = await request.get(localPath(url))
+          .set('Host', LOCAL_HOST)
+        assert.strictEqual(res.status, 200)
+        const contentType = res.headers['content-type'].split(';')[0].trim()
+        assert.strictEqual(contentType, 'application/json')
+        const body = res.body
+        assert.ok(body)
+        assert.strictEqual(typeof body, 'object')
+        assert.notEqual(body, null)
+        assert.strictEqual(
+          body.activitypub_universal_client_id,
+          true
+        )
+      }
+    )
+    it(
+      'has ActivityPub universal client ID flag on actor',
+      async () => {
+        assert.strictEqual(actor.universalClientID, true)
+      }
+    )
+    it('has the oauth @context on the actor', () => {
+      assert(actor['@context'])
+      assert(
+        actor['@context'].includes(
+          'https://purl.archive.org/socialweb/oauth/1.1'
+        )
+      )
+    })
+  })
+
+  describe('Local reply to an unfetchable note', () => {
+    let actor = null
+    let token = null
+    let createReply = null
+
+    before(async () => {
+      [actor, token] = await registerActor()
+    })
+
+    it('can post a reply to an unfetchable note', async () => {
+      createReply = await doActivity(actor, token, {
+        '@context': AS2_CONTEXT,
+        to: [actor.followers],
+        type: 'Create',
+        object: {
+          type: 'Note',
+          contentMap: {
+            en: 'A reply to a note that cannot be fetched'
+          },
+          inReplyTo: `https://localhost:${BAD_PORT}/user/nonexistent/note/2`
+        }
+      })
+      assert.ok(createReply)
+      assert.ok(createReply.object)
+      assert.ok(createReply.object.id)
+    })
+
+    it("appears in the actor's outbox", async () => {
+      assert(await isInStream(actor.outbox, createReply, token))
+    })
+  })
+
+  describe('Local collection page with item addressed to unfetchable remote actor', () => {
+    let actor = null
+    let token = null
+    let note = null
+    let collectionPage = null
+    const unfetchableActor = `https://localhost:${BAD_PORT}/actor`
+
+    before(async () => {
+      [actor, token] = await registerActor()
+      actor = await getObject(actor.id, token)
+      const createNote = await doActivity(actor, token, {
+        '@context': AS2_CONTEXT,
+        to: [
+          PUBLIC,
+          unfetchableActor
+        ],
+        type: 'Create',
+        object: {
+          type: 'Note',
+          contentMap: {
+            en: 'A local note addressed to an unfetchable remote actor'
+          }
+        }
+      })
+      note = createNote.object
+      collectionPage = await doActivity(actor, token, {
+        '@context': AS2_CONTEXT,
+        to: PUBLIC,
+        type: 'Create',
+        object: {
+          type: 'OrderedCollectionPage',
+          orderedItems: [note.id],
+          nameMap: {
+            en: 'Collection page with item addressed to unfetchable remote actor'
+          }
+        }
+      })
+    })
+
+    it('can get the collection page without failing', async () => {
+      const object = await getObject(collectionPage.object.id, token)
+      assert.strictEqual(object.id, collectionPage.object.id)
+      assert.ok(Array.isArray(object.orderedItems))
+      assert.strictEqual(object.orderedItems.length, 1)
+      assert.strictEqual(object.orderedItems[0].id, note.id)
+    })
+  })
+
+  describe('seekItem', () => {
+    let actor, token, note, privateActivity, missingItem, customCollection
+    let outboxPages
+
+    const seek = async (collection, item, principal = token) => {
+      assert.strictEqual(typeof collection.seekItem, 'string')
+      const url = new URL(collection.seekItem)
+      assert.strictEqual(url.protocol, 'https:')
+      url.searchParams.set('item', idOf(item))
+      return request.get(localPath(url))
+        .set('Host', LOCAL_HOST)
+        .set({
+          Accept: AS2,
+          ...(principal ? { Authorization: `Bearer ${principal}` } : {})
+        })
+        .redirects(0)
+    }
+
+    const assertRedirect = (res, page) => {
+      assert.ok([307, 308].includes(res.status), `Expected redirect, got ${res.status}`)
+      assert.strictEqual(res.headers.location, idOf(page))
+    }
+
+    const assertNotFound = async (res) => {
+      assert.strictEqual(res.status, 404)
+      assert.match(res.headers['content-type'], /^application\/problem\+json(?:;|$)/)
+      assert.strictEqual((res.body).status, 404)
+      assert.strictEqual(res.headers.location, undefined)
+    }
+
+    const assertDiscovery = (collection) => {
+      assert.strictEqual(typeof collection.seekItem, 'string')
+      assert.strictEqual(new URL(collection.seekItem).protocol, 'https:')
+      const contexts = [].concat(collection['@context'])
+      assert.ok(contexts.some((context) =>
+        typeof context === 'string' &&
+        /^https:\/\/purl\.archive\.org\/socialweb\/seekitem(?:\/1(?:\.0(?:\.0)?)?)?$/.test(context)
+      ), 'Expected the seekItem extension context')
+    }
+
+    before(async () => {
+      [actor, token] = await registerActor()
+      note = (await doActivity(actor, token, {
+        '@context': AS2_CONTEXT,
+        type: 'Create',
+        to: PUBLIC,
+        object: { type: 'Note', content: 'A note for seekItem tests' }
+      })).object
+      customCollection = (await doActivity(actor, token, {
+        '@context': AS2_CONTEXT,
+        type: 'Create',
+        to: PUBLIC,
+        object: { type: 'Collection', name: 'Seekable collection' }
+      })).object
+      missingItem = (await doActivity(actor, token, {
+        '@context': AS2_CONTEXT,
+        type: 'Create',
+        to: PUBLIC,
+        object: { type: 'Note', content: 'Not a member of the tested collections' }
+      })).object
+      privateActivity = await doActivity(actor, token, {
+        '@context': AS2_CONTEXT,
+        type: 'IntransitiveActivity',
+        to: idOf(actor.followers)
+      })
+      for (let i = 0; i < 45; i++) {
+        await doActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          type: 'IntransitiveActivity',
+          to: PUBLIC
+        })
+      }
+      await settle()
+      outboxPages = []
+      const outbox = await getObject(idOf(actor.outbox), token)
+      for (let ref = outbox.first; ref;) {
+        const page = await getObject(idOf(ref), token)
+        outboxPages.push(page)
+        ref = page.next
+      }
+      assert.ok(outboxPages.length >= 3, 'Expected at least three outbox pages')
+    })
+
+    for (const property of [
+      'inbox', 'outbox', 'followers', 'following', 'liked',
+      'pendingFollowing', 'pendingFollowers', 'blocked'
+    ]) {
+      it(`advertises seekItem on the actor's ${property}`, async () => {
+        assertDiscovery(await getObject(idOf(actor[property]), token))
+      })
+    }
+
+    for (const property of ['replies', 'likes', 'shares']) {
+      it(`advertises seekItem on a Note's ${property}`, async () => {
+        assertDiscovery(await getObject(idOf(note[property]), token))
+      })
+    }
+
+    for (const position of ['first', 'middle', 'last']) {
+      it(`finds an activity on the ${position} outbox page`, async () => {
+        const index = position === 'first'
+          ? 0
+          : position === 'last'
+            ? outboxPages.length - 1
+            : Math.floor(outboxPages.length / 2)
+        const page = outboxPages[index]
+        const item = page.orderedItems.find((item) => idOf(item) !== privateActivity.id)
+        assert.ok(item, 'Expected a public activity on the page')
+        const outbox = await getObject(idOf(actor.outbox), token)
+        assertRedirect(await seek(outbox, item), page)
+      })
+    }
+
+    it('returns 404 for a readable object that is not an outbox member', async () => {
+      await getObject(idOf(missingItem), token)
+      const outbox = await getObject(idOf(actor.outbox), token)
+      await assertNotFound(await seek(outbox, missingItem))
+    })
+
+    it('hides membership of an inbox the anonymous principal cannot read', async () => {
+      const inbox = await getObject(idOf(actor.inbox), token)
+      const page = await getObject(idOf(inbox.first), token)
+      const item = page.orderedItems[0]
+      assert.ok(item)
+      assertRedirect(await seek(inbox, item), page)
+      await assertNotFound(await seek(inbox, item, null))
+    })
+
+    it('hides a followers-only activity in a public outbox from an anonymous principal', async () => {
+      const outbox = await getObject(idOf(actor.outbox), token)
+      const page = outboxPages.find((page) =>
+        page.orderedItems.some((item) => idOf(item) === privateActivity.id)
+      )
+      assert.ok(page)
+      await getObject(privateActivity.id, token)
+      const anonymous = await request.get(localPath(privateActivity.id))
+        .set('Host', LOCAL_HOST)
+        .set({ Accept: AS2 })
+      assert.ok([401, 403, 404].includes(anonymous.status))
+      assertRedirect(await seek(outbox, privateActivity), page)
+      await assertNotFound(await seek(outbox, privateActivity, null))
+    })
+
+    it('advertises seekItem on a user-created Collection', async () => {
+      const collection = await getObject(idOf(customCollection), token)
+      assert.ok(collection.first)
+      assertDiscovery(collection)
+    })
+
+    it('finds added items and stops finding a removed item while it remains readable', async () => {
+      for (const item of [note, missingItem]) {
+        await doActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          type: 'Add',
+          to: PUBLIC,
+          object: idOf(item),
+          target: idOf(customCollection)
+        })
+      }
+      const collection = await getObject(idOf(customCollection), token)
+      const page = await getObject(idOf(collection.first), token)
+      for (const item of [note, missingItem]) {
+        assert.ok(page.items.some((member) => idOf(member) === idOf(item)))
+        assertRedirect(await seek(collection, item), page)
+      }
+      await doActivity(actor, token, {
+        '@context': AS2_CONTEXT,
+        type: 'Remove',
+        to: PUBLIC,
+        object: idOf(note),
+        target: idOf(customCollection)
+      })
+      await getObject(idOf(note), token)
+      await assertNotFound(await seek(collection, note))
+      assertRedirect(await seek(collection, missingItem), page)
+    })
+  })
+
+  describe('Add Bootstrap', () => {
+    let username
+    let password
+    before(async () => {
+      [username, , password] = await registerUser()
+    })
+    it('bootstrap in registration form', async () => {
+      const res = await request.get(localPath(`${LOCAL_ORIGIN}/register`))
+        .set('Host', LOCAL_HOST)
+      const body = res.text
+      assert.match(
+        body,
+        /<link rel="stylesheet" href="\/bootstrap\/css\/bootstrap.min.css">/
+      )
+      assert.match(
+        body,
+        /<script src="\/bootstrap\/js\/bootstrap.min.js"><\/script>/
+      )
+      assert.match(body, /<script src="\/popper\/popper.min.js"><\/script>/)
+    })
+    it('bootstrap in login form', async () => {
+      const res = await request.get(localPath(`${LOCAL_ORIGIN}/login`))
+        .set('Host', LOCAL_HOST)
+      const body = res.text
+      assert.match(
+        body,
+        /<link rel="stylesheet" href="\/bootstrap\/css\/bootstrap.min.css">/
+      )
+      assert.match(
+        body,
+        /<script src="\/bootstrap\/js\/bootstrap.min.js"><\/script>/
+      )
+      assert.match(body, /<script src="\/popper\/popper.min.js"><\/script>/)
+    })
+    it('bootstrap in registration results', async () => {
+      const username = 'testbootstrap'
+      const password = 'testbootstrap'
+      const res = await request.post(localPath(`${LOCAL_ORIGIN}/register`))
+        .set('Host', LOCAL_HOST)
+        .set({ 'Content-Type': 'application/x-www-form-urlencoded' })
+        .send(querystring.stringify({
+          username,
+          password,
+          confirmation: password
+        }))
+      const body = res.text
+      assert.match(
+        body,
+        /<link rel="stylesheet" href="\/bootstrap\/css\/bootstrap.min.css">/
+      )
+      assert.match(
+        body,
+        /<script src="\/bootstrap\/js\/bootstrap.min.js"><\/script>/
+      )
+      assert.match(body, /<script src="\/popper\/popper.min.js"><\/script>/)
+    })
+    it('bootstrap in login results', async () => {
+      // NB: registered in previous test
+      const res = await request.post(localPath(`${LOCAL_ORIGIN}/login`))
+        .set('Host', LOCAL_HOST)
+        .set({ 'Content-Type': 'application/x-www-form-urlencoded' })
+        .send(querystring.stringify({
+          username,
+          password
+        }))
+        .redirects(0)
+      const location = res.headers.location
+      const cookie = res.headers['set-cookie']
+      const res2 = await request.get(localPath(new URL(location, `${LOCAL_ORIGIN}/`)))
+        .set('Host', LOCAL_HOST)
+        .set({ Cookie: cookie })
+      const body2 = res2.text
+      assert.match(
+        body2,
+        /<link rel="stylesheet" href="\/bootstrap\/css\/bootstrap.min.css">/
+      )
+      assert.match(
+        body2,
+        /<script src="\/bootstrap\/js\/bootstrap.min.js"><\/script>/
+      )
+      assert.match(body2, /<script src="\/popper\/popper.min.js"><\/script>/)
+    })
+  })
+})
+
+describe('onepage.pub', () => {
+  let child = null
+  let remote = null
+  let client = null
+
+  before(async () => {
+    child = await startServer(MAIN_PORT)
+    remote = await startServer(REMOTE_PORT)
+    client = await startClientServer(CLIENT_PORT)
+  })
+
+  after(() => {
+    child.kill('SIGTERM')
+    remote.kill('SIGTERM')
+    client.close()
+  })
+
+  describe('Remote delivery', () => {
+    let actor1 = null
+    let token1 = null
+    let actor2 = null
+    let token2 = null
+
+    before(async () => {
+      [actor1, token1] = await registerActor(MAIN_PORT);
+      [actor2, token2] = await registerActor(REMOTE_PORT)
+    })
+
+    it('sends to remote addressees', async () => {
+      const activity = {
+        '@context': AS2_CONTEXT,
+        type: 'IntransitiveActivity',
+        to: actor2.id
+      }
+      const res = await fetch(actor1.outbox, {
+        method: 'POST',
+        headers: {
+          'Content-Type':
+            'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
+          Authorization: `Bearer ${token1}`
+        },
+        body: JSON.stringify(activity)
+      })
+      const body = await res.text()
+      const obj = JSON.parse(body)
+      await settle(MAIN_PORT)
+      const inboxRes = await fetch(actor2.inbox, {
+        headers: { Authorization: `Bearer ${token2}` }
+      })
+      assert(inboxRes.ok)
+      const inbox = await inboxRes.json()
+      const inboxPageRes = await fetch(inbox.first.id, {
+        headers: { Authorization: `Bearer ${token2}` }
+      })
+      assert(inboxPageRes.ok)
+      const inboxPage = await inboxPageRes.json()
+      assert(inboxPage)
+      assert(Array.isArray(inboxPage.orderedItems))
+      assert(inboxPage.orderedItems.some((act) => act.id === obj.id))
+    })
+
+    it('receives from remote senders', async () => {
+      const activity = {
+        '@context': AS2_CONTEXT,
+        type: 'IntransitiveActivity',
+        to: actor1.id
+      }
+      const res = await fetch(actor2.outbox, {
+        method: 'POST',
+        headers: {
+          'Content-Type':
+            'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
+          Authorization: `Bearer ${token2}`
+        },
+        body: JSON.stringify(activity)
+      })
+      const body = await res.text()
+      const obj = JSON.parse(body)
+      // Wait for delivery!
+      await settle(REMOTE_PORT)
+      const inbox = await (
+        await fetch(actor1.inbox, {
+          headers: { Authorization: `Bearer ${token1}` }
+        })
+      ).json()
+      const inboxPage = await (
+        await fetch(inbox.first.id, {
+          headers: { Authorization: `Bearer ${token1}` }
+        })
+      ).json()
+      assert(inboxPage.orderedItems.some((act) => act.id === obj.id))
     })
   })
 
@@ -2919,54 +5129,6 @@ describe('onepage.pub', () => {
     })
   })
 
-  describe('Undo Announce Activity', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let createNote = null
-    let announce = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor()
-      createNote = await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, world!'
-          }
-        }
-      })
-      await settle(MAIN_PORT)
-      announce = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC],
-        type: 'Announce',
-        object: createNote.object.id
-      })
-      await settle(REMOTE_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC],
-        type: 'Undo',
-        object: announce.id
-      })
-      await settle(REMOTE_PORT)
-    })
-
-    it('correct count of shares', async () => {
-      const shares = await getObject(createNote.object.shares.id, token1)
-      assert.equal(shares.totalItems, 0)
-    })
-
-    it('announce not in shares', async () => {
-      assert(!(await isInStream(createNote.object.shares, announce, token1)))
-    })
-  })
-
   describe('Remote Undo Like Activity', () => {
     let actor1 = null
     let token1 = null
@@ -3179,308 +5341,6 @@ describe('onepage.pub', () => {
 
     it('other is no longer in pending following', async () => {
       assert(!(await isInStream(actor2.pendingFollowing, follow, token2)))
-    })
-  })
-
-  describe('Update profile', () => {
-    let actor1 = null
-    let token1 = null
-    let fetched = null
-    before(async () => {
-      [actor1, token1] = await registerActor()
-      await doActivity(actor1, token1, {
-        type: 'Update',
-        object: {
-          id: actor1.id,
-          name: 'Ephemeral Test Actor',
-          summaryMap: {
-            en: 'Hello, I am a test actor!'
-          }
-        }
-      })
-      fetched = await getObject(actor1.id, token1)
-    })
-
-    it('actor has new name', async () => {
-      assert.strictEqual(fetched.name, 'Ephemeral Test Actor')
-    })
-
-    it('actor has new summary', async () => {
-      assert.strictEqual(fetched.summaryMap?.en, 'Hello, I am a test actor!')
-    })
-  })
-
-  describe('Update profile with invalid data', () => {
-    let actor1 = null
-    let token1 = null
-    const invalidUpdate = (prop) => {
-      return {
-        type: 'Update',
-        object: {
-          id: actor1.id,
-          [prop]: 'INVALID'
-        }
-      }
-    }
-    before(async () => {
-      [actor1, token1] = await registerActor()
-    })
-
-    it('fails on setting inbox', async () => {
-      const status = await failActivity(actor1, token1, invalidUpdate('inbox'))
-      assert(status >= 400 && status <= 499)
-    })
-
-    it('fails on setting followers', async () => {
-      const status = await failActivity(
-        actor1,
-        token1,
-        invalidUpdate('followers')
-      )
-      assert(status >= 400 && status <= 499)
-    })
-
-    it('fails on setting following', async () => {
-      const status = await failActivity(
-        actor1,
-        token1,
-        invalidUpdate('following')
-      )
-      assert(status >= 400 && status <= 499)
-    })
-
-    it('fails on setting liked', async () => {
-      const status = await failActivity(actor1, token1, invalidUpdate('liked'))
-      assert(status >= 400 && status <= 499)
-    })
-
-    it('fails on setting blocked', async () => {
-      const status = await failActivity(
-        actor1,
-        token1,
-        invalidUpdate('blocked')
-      )
-      assert(status >= 400 && status <= 499)
-    })
-
-    it('fails on setting pendingFollowers', async () => {
-      const status = await failActivity(
-        actor1,
-        token1,
-        invalidUpdate('pendingFollowers')
-      )
-      assert(status >= 400 && status <= 499)
-    })
-
-    it('fails on setting pendingFollowing', async () => {
-      const status = await failActivity(
-        actor1,
-        token1,
-        invalidUpdate('pendingFollowing')
-      )
-      assert(status >= 400 && status <= 499)
-    })
-
-    it('fails on setting outbox', async () => {
-      const status = await failActivity(
-        actor1,
-        token1,
-        invalidUpdate('outbox')
-      )
-      assert(status >= 400 && status <= 499)
-    })
-  })
-
-  describe('Update profile with same data', () => {
-    let actor1 = null
-    let token1 = null
-    const duplicateUpdate = (prop) => {
-      return {
-        type: 'Update',
-        object: {
-          id: actor1.id,
-          [prop]: actor1[prop]
-        }
-      }
-    }
-    before(async () => {
-      [actor1, token1] = await registerActor()
-    })
-
-    it('succeeds on setting duplicate inbox', async () => {
-      let update = null
-      try {
-        update = await doActivity(actor1, token1, duplicateUpdate('inbox'))
-      } catch (e) {
-        assert(false)
-      }
-      assert.strictEqual(update.object?.inbox?.id, actor1.inbox)
-    })
-
-    it('succeeds on setting duplicate followers', async () => {
-      const update = await doActivity(
-        actor1,
-        token1,
-        duplicateUpdate('followers')
-      )
-      assert.strictEqual(update.object?.followers?.id, actor1.followers)
-    })
-
-    it('succeeds on setting duplicate following', async () => {
-      const update = await doActivity(
-        actor1,
-        token1,
-        duplicateUpdate('following')
-      )
-      assert.strictEqual(update.object?.following?.id, actor1.following)
-    })
-
-    it('succeeds on setting duplicate liked', async () => {
-      const update = await doActivity(actor1, token1, duplicateUpdate('liked'))
-      assert.strictEqual(update.object?.liked?.id, actor1.liked)
-    })
-
-    it('succeeds on setting duplicate blocked', async () => {
-      const update = await doActivity(
-        actor1,
-        token1,
-        duplicateUpdate('blocked')
-      )
-      assert.strictEqual(update.object?.blocked?.id, actor1.blocked?.id)
-    })
-
-    it('succeeds on setting duplicate pendingFollowers', async () => {
-      const update = await doActivity(
-        actor1,
-        token1,
-        duplicateUpdate('pendingFollowers')
-      )
-      assert.strictEqual(
-        update.object?.pendingFollowers?.id,
-        actor1.pendingFollowers?.id
-      )
-    })
-
-    it('succeeds on setting duplicate pendingFollowing', async () => {
-      const update = await doActivity(
-        actor1,
-        token1,
-        duplicateUpdate('pendingFollowing')
-      )
-      assert.strictEqual(
-        update.object?.pendingFollowing?.id,
-        actor1.pendingFollowing?.id
-      )
-    })
-
-    it('succeeds on setting duplicate outbox', async () => {
-      const update = await doActivity(
-        actor1,
-        token1,
-        duplicateUpdate('outbox')
-      )
-      assert.strictEqual(update.object?.outbox?.id, actor1.outbox)
-    })
-  })
-
-  describe('Login', () => {
-    let username = null
-    let password = null
-
-    before(async () => {
-      [username, , password] = await registerUser()
-    })
-
-    it('can get Login page', async () => {
-      const res = await fetch(`https://localhost:${MAIN_PORT}/login`)
-      const body = await res.text()
-      assert.strictEqual(res.status, 200)
-      assert.strictEqual(
-        res.headers.get('Content-Type'),
-        'text/html; charset=utf-8'
-      )
-      assert(body.includes('<form'))
-      assert(body.includes('name="username"'))
-      assert(body.includes('name="password"'))
-      assert(body.includes('type="submit"'))
-    })
-
-    it('can log in a user', async () => {
-      const res = await fetch(`https://localhost:${MAIN_PORT}/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: querystring.stringify({
-          username,
-          password
-        }),
-        redirect: 'manual'
-      })
-      const body = await res.text()
-      assert.strictEqual(
-        res.status,
-        302,
-        `Bad status code ${res.status}: ${body}`
-      )
-      assert.ok(res.headers.get('Location'))
-      assert.ok(res.headers.get('Set-Cookie'))
-      const location = res.headers.get('Location')
-      const cookie = res.headers.get('Set-Cookie')
-      const res2 = await fetch(
-        new URL(location, `https://localhost:${MAIN_PORT}/`),
-        {
-          headers: { Cookie: cookie }
-        }
-      )
-      const body2 = await res2.text()
-      assert.strictEqual(
-        res2.status,
-        200,
-        `Bad status code ${res2.status}: ${body2}`
-      )
-      assert(body2.includes('Logged in'))
-      assert(body2.includes(username))
-      assert(body2.match('<span class="token">.+?</span>'))
-    })
-  })
-
-  describe('Registration sets cookie', () => {
-    it('can get cookie from registration', async () => {
-      const username = 'testregcookie'
-      const password = 'testregcookiepass'
-      const reg = await fetch(`https://localhost:${MAIN_PORT}/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: querystring.stringify({
-          username,
-          password,
-          confirmation: password
-        })
-      })
-      const text = await reg.text()
-      assert.strictEqual(
-        reg.status,
-        200,
-        `Bad status code ${reg.status}: ${text}`
-      )
-      const cookie = reg.headers.get('Set-Cookie')
-      assert.ok(cookie)
-      assert(cookie.match('sid'))
-    })
-  })
-
-  describe('OAuth discovery by actor', () => {
-    let actor = null
-
-    before(async () => {
-      [actor] = await registerActor()
-    })
-
-    it('has an OAuth authorization endpoint', async () => {
-      assert.ok(actor.endpoints.oauthAuthorizationEndpoint)
-    })
-
-    it('has an OAuth token endpoint', async () => {
-      assert.ok(actor.endpoints.oauthTokenEndpoint)
     })
   })
 
@@ -3907,93 +5767,11 @@ describe('onepage.pub', () => {
     })
   })
 
-  describe('Add Bootstrap', () => {
-    let username = null
-    let actor = null
-    let password = null
-    let cookie = null
+  describe('Add Bootstrap authorization form', () => {
+    let actor
+    let cookie
     before(async () => {
-      [username, , password, cookie] = await registerUser()
-      actor = await userToActor(username)
-    })
-    it('bootstrap in registration form', async () => {
-      const res = await fetch(`https://localhost:${MAIN_PORT}/register`)
-      const body = await res.text()
-      assert.match(
-        body,
-        /<link rel="stylesheet" href="\/bootstrap\/css\/bootstrap.min.css">/
-      )
-      assert.match(
-        body,
-        /<script src="\/bootstrap\/js\/bootstrap.min.js"><\/script>/
-      )
-      assert.match(body, /<script src="\/popper\/popper.min.js"><\/script>/)
-    })
-    it('bootstrap in login form', async () => {
-      const res = await fetch(`https://localhost:${MAIN_PORT}/login`)
-      const body = await res.text()
-      assert.match(
-        body,
-        /<link rel="stylesheet" href="\/bootstrap\/css\/bootstrap.min.css">/
-      )
-      assert.match(
-        body,
-        /<script src="\/bootstrap\/js\/bootstrap.min.js"><\/script>/
-      )
-      assert.match(body, /<script src="\/popper\/popper.min.js"><\/script>/)
-    })
-    it('bootstrap in registration results', async () => {
-      const username = 'testbootstrap'
-      const password = 'testbootstrap'
-      const res = await fetch(`https://localhost:${MAIN_PORT}/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: querystring.stringify({
-          username,
-          password,
-          confirmation: password
-        })
-      })
-      const body = await res.text()
-      assert.match(
-        body,
-        /<link rel="stylesheet" href="\/bootstrap\/css\/bootstrap.min.css">/
-      )
-      assert.match(
-        body,
-        /<script src="\/bootstrap\/js\/bootstrap.min.js"><\/script>/
-      )
-      assert.match(body, /<script src="\/popper\/popper.min.js"><\/script>/)
-    })
-    it('bootstrap in login results', async () => {
-      // NB: registered in previous test
-      const res = await fetch(`https://localhost:${MAIN_PORT}/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: querystring.stringify({
-          username,
-          password
-        }),
-        redirect: 'manual'
-      })
-      const location = res.headers.get('Location')
-      const cookie = res.headers.get('Set-Cookie')
-      const res2 = await fetch(
-        new URL(location, `https://localhost:${MAIN_PORT}/`),
-        {
-          headers: { Cookie: cookie }
-        }
-      )
-      const body2 = await res2.text()
-      assert.match(
-        body2,
-        /<link rel="stylesheet" href="\/bootstrap\/css\/bootstrap.min.css">/
-      )
-      assert.match(
-        body2,
-        /<script src="\/bootstrap\/js\/bootstrap.min.js"><\/script>/
-      )
-      assert.match(body2, /<script src="\/popper\/popper.min.js"><\/script>/)
+      [actor, , cookie] = await registerActor()
     })
     it('bootstrap in authorization form', async () => {
       const state = crypto.randomBytes(16).toString('hex')
@@ -4026,462 +5804,6 @@ describe('onepage.pub', () => {
         /<script src="\/bootstrap\/js\/bootstrap.min.js"><\/script>/
       )
       assert.match(body, /<script src="\/popper\/popper.min.js"><\/script>/)
-    })
-  })
-
-  describe('Cannot overwrite object properties', () => {
-    let actor = null
-    let token = null
-    let object = null
-    before(async () => {
-      [actor, token] = await registerActor()
-      const activity = await doActivity(actor, token, {
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, World!'
-          }
-        }
-      })
-      object = activity.object
-    })
-
-    it('cannot change id', async () => {
-      assert(
-        await cantUpdate(actor, token, object, {
-          id: 'https://example.com/object/1'
-        })
-      )
-    })
-
-    it('cannot change replies', async () => {
-      assert(
-        await cantUpdate(actor, token, object, {
-          replies: 'https://example.com/collection/3'
-        })
-      )
-    })
-
-    it('cannot change likes', async () => {
-      assert(
-        await cantUpdate(actor, token, object, {
-          likes: 'https://example.com/collection/4'
-        })
-      )
-    })
-
-    it('cannot change shares', async () => {
-      assert(
-        await cantUpdate(actor, token, object, {
-          shares: 'https://example.com/collection/5'
-        })
-      )
-    })
-
-    it('cannot change published', async () => {
-      assert(
-        await cantUpdate(actor, token, object, {
-          published: '20230920T00:00:00Z'
-        })
-      )
-    })
-
-    it('cannot change updated', async () => {
-      assert(
-        await cantUpdate(actor, token, object, {
-          updated: '20230920T00:00:00Z'
-        })
-      )
-    })
-
-    it('cannot change attributedTo', async () => {
-      assert(
-        await cantUpdate(actor, token, object, {
-          attributedTo: 'https://example.com/user/3'
-        })
-      )
-    })
-  })
-
-  describe('Cannot overwrite collection properties', () => {
-    let actor = null
-    let token = null
-    let object = null
-    before(async () => {
-      [actor, token] = await registerActor()
-      object = actor.followers
-    })
-
-    it('cannot change first', async () => {
-      assert(
-        await cantUpdate(actor, token, object, {
-          first: 'https://example.com/object/1'
-        })
-      )
-    })
-
-    it('cannot change last', async () => {
-      assert(
-        await cantUpdate(actor, token, object, {
-          last: 'https://example.com/collection/3'
-        })
-      )
-    })
-
-    it('cannot change current', async () => {
-      assert(
-        await cantUpdate(actor, token, object, {
-          current: 'https://example.com/collection/4'
-        })
-      )
-    })
-
-    it('cannot change items', async () => {
-      assert(
-        await cantUpdate(actor, token, object, {
-          items: ['https://example.com/foo/bar']
-        })
-      )
-    })
-
-    it('cannot change orderedItems', async () => {
-      assert(
-        await cantUpdate(actor, token, object, {
-          orderedItems: ['https://example.com/foo/bar']
-        })
-      )
-    })
-
-    it('cannot change totalItems', async () => {
-      assert(await cantUpdate(actor, token, object, { totalItems: 69 }))
-    })
-  })
-
-  describe('Cannot overwrite collection page properties', () => {
-    let actor = null
-    let token = null
-    before(async () => {
-      [actor, token] = await registerActor()
-    })
-
-    it('cannot change next', async () => {
-      const coll = await getObject(actor.followers, token)
-      const object = await getObject(coll.first.id, token)
-      assert(
-        await cantUpdate(actor, token, object, {
-          next: 'https://example.com/object/1'
-        })
-      )
-    })
-
-    it('cannot change prev', async () => {
-      const coll = await getObject(actor.followers, token)
-      const object = await getObject(coll.first.id, token)
-      assert(
-        await cantUpdate(actor, token, object, {
-          prev: 'https://example.com/collection/3'
-        })
-      )
-    })
-
-    it('cannot change partOf', async () => {
-      const coll = await getObject(actor.followers, token)
-      const object = await getObject(coll.first.id, token)
-      assert(
-        await cantUpdate(actor, token, object, {
-          partOf: 'https://example.com/collection/25'
-        })
-      )
-    })
-
-    it('cannot change items', async () => {
-      const coll = await getObject(actor.followers, token)
-      const object = await getObject(coll.first.id, token)
-      assert(
-        await cantUpdate(actor, token, object, {
-          items: ['https://example.com/foo/bar']
-        })
-      )
-    })
-
-    it('cannot change orderedItems', async () => {
-      const coll = await getObject(actor.followers, token)
-      const object = await getObject(coll.first.id, token)
-      assert(
-        await cantUpdate(actor, token, object, {
-          orderedItems: ['https://example.com/foo/bar']
-        })
-      )
-    })
-
-    it('cannot change startIndex', async () => {
-      const coll = await getObject(actor.followers, token)
-      const object = await getObject(coll.first.id, token)
-      assert(await cantUpdate(actor, token, object, { startIndex: 50 }))
-    })
-  })
-
-  describe('Multiple activity types', () => {
-    let actor = null
-    let token = null
-    let activity = null
-    before(async () => {
-      [actor, token] = await registerActor()
-    })
-    it('can post an activity with multiple types', async () => {
-      activity = await doActivity(actor, token, {
-        '@context': [
-          AS2_CONTEXT,
-          {
-            Meditate: {
-              '@type': '@id'
-            }
-          }
-        ],
-        type: ['Meditate', 'IntransitiveActivity']
-      })
-      assert.ok(activity)
-    })
-    it('activity has multiple types', async () => {
-      assert(Array.isArray(activity.type))
-      assert(activity.type.includes('Meditate'))
-      assert(activity.type.includes('IntransitiveActivity'))
-    })
-    it('can fetch new activity', async () => {
-      const act2 = await getObject(activity.id, token)
-      assert(Array.isArray(act2.type))
-      assert(act2.type.includes('Meditate'))
-      assert(act2.type.includes('IntransitiveActivity'))
-    })
-  })
-
-  describe('Implicit create', () => {
-    let actor = null
-    let token = null
-    before(async () => {
-      [actor, token] = await registerActor()
-    })
-    it('known type is wrapped a Create activity', async () => {
-      const activity = await doActivity(actor, token, {
-        type: 'Note',
-        contentMap: {
-          en: 'Hello, World!'
-        }
-      })
-      assert.ok(activity.id)
-      assert.strictEqual(activity.type, 'Create')
-      assert.ok(activity.object)
-      assert.strictEqual(activity.object.type, 'Note')
-      assert.ok(activity.object.contentMap)
-      assert.strictEqual(activity.object.contentMap.en, 'Hello, World!')
-    })
-
-    it('extension type with known object type is wrapped', async () => {
-      const activity = await doActivity(actor, token, {
-        '@context': [
-          AS2_CONTEXT,
-          {
-            test: 'https://evanp.github.io/onepage.pub/test#',
-            Salute: {
-              '@id': 'test:Salute',
-              '@type': '@id'
-            }
-          }
-        ],
-        type: ['Salute', 'Note'],
-        contentMap: {
-          en: 'Hello, World!'
-        }
-      })
-      assert.ok(activity.id)
-      assert.strictEqual(activity.type, 'Create')
-      assert.ok(activity.object)
-      assert.ok(activity.object.type.includes('Note'))
-      assert.ok(activity.object.type.includes('Salute'))
-      assert.ok(activity.object.contentMap)
-      assert.strictEqual(activity.object.contentMap.en, 'Hello, World!')
-    })
-
-    it('extension type with known activity type is not wrapped', async () => {
-      const activity = await doActivity(actor, token, {
-        '@context': [
-          AS2_CONTEXT,
-          {
-            test: 'https://evanp.github.io/onepage.pub/test#',
-            Think: {
-              '@id': 'test:Think',
-              '@type': '@id'
-            }
-          }
-        ],
-        type: ['Think', 'IntransitiveActivity']
-      })
-      assert.ok(activity.id)
-      assert.ok(activity.type.includes('Think'))
-      assert.ok(activity.type.includes('IntransitiveActivity'))
-    })
-
-    it('extension type with ducktype properties is not wrapped', async () => {
-      const activity = await doActivity(actor, token, {
-        '@context': [
-          AS2_CONTEXT,
-          {
-            test: 'https://evanp.github.io/onepage.pub/test#',
-            Bake: {
-              '@id': 'test:Bake',
-              '@type': '@id'
-            },
-            Cake: {
-              '@id': 'test:Cake',
-              '@type': '@id'
-            }
-          }
-        ],
-        type: 'Bake',
-        object: {
-          type: 'Cake',
-          nameMap: {
-            en: 'A chocolate cake'
-          }
-        }
-      })
-      assert.ok(activity.id)
-      assert.ok(activity.type.includes('Bake'))
-      assert.ok(activity.type.includes('Activity'))
-    })
-
-    it('extension type without ducktype properties is wrapped', async () => {
-      const activity = await doActivity(actor, token, {
-        '@context': [
-          AS2_CONTEXT,
-          {
-            test: 'https://evanp.github.io/onepage.pub/test#',
-            Cake: {
-              '@id': 'test:Cake',
-              '@type': '@id'
-            }
-          }
-        ],
-        type: 'Cake',
-        nameMap: {
-          en: 'A chocolate cake'
-        }
-      })
-      assert.ok(activity.id)
-      assert.strictEqual(activity.type, 'Create')
-      assert.ok(activity.object.type.includes('Cake'))
-      assert.ok(activity.object.type.includes('Object'))
-    })
-
-    it('absent type without ducktype properties is wrapped', async () => {
-      const activity = await doActivity(actor, token, {
-        nameMap: {
-          en: 'A chocolate cake'
-        }
-      })
-      assert.ok(activity.id)
-      assert.strictEqual(activity.type, 'Create')
-      assert.strictEqual(activity.object.type, 'Object')
-      assert.strictEqual(activity.object.nameMap.en, 'A chocolate cake')
-    })
-
-    it('absent type with ducktype properties is not wrapped', async () => {
-      const createCollection = await doActivity(actor, token, {
-        type: 'Create',
-        object: {
-          type: 'Collection',
-          name: 'My Stuff'
-        }
-      })
-      const collectionId = createCollection.object.id
-      const activity = await doActivity(actor, token, {
-        target: collectionId
-      })
-      assert.ok(activity.id)
-      assert.strictEqual(activity.type, 'Activity')
-    })
-  })
-
-  describe('Invitation code', () => {
-    const CODE = 'icky-serving-18750'
-    let server = null
-    before(async () => {
-      server = await startServer(THIRD_PORT, { OPP_INVITE_CODE: CODE })
-    })
-    after(() => {
-      server.kill()
-    })
-    it('registration form has invitation code input', async () => {
-      const res = await fetch(`https://localhost:${THIRD_PORT}/register`)
-      const body = await res.text()
-      assert(body.includes('name="invitecode"'))
-    })
-    it('registration without an invitation code fails', async () => {
-      const username = 'testusernocode1'
-      const password = 'testpasswordnocode1'
-      const res = await fetch(`https://localhost:${THIRD_PORT}/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: querystring.stringify({
-          username,
-          password,
-          confirmation: password
-        })
-      })
-      const body = await res.text()
-      assert.strictEqual(
-        res.status,
-        400,
-        `Bad status code ${res.status}: ${body}`
-      )
-    })
-    it('registration with wrong invitation code fails', async () => {
-      const username = 'testuserbadcode1'
-      const password = 'testpasswordbadcode1'
-      const res = await fetch(`https://localhost:${THIRD_PORT}/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: querystring.stringify({
-          username,
-          password,
-          confirmation: password,
-          invitecode: 'bad-code-11111'
-        })
-      })
-      const body = await res.text()
-      assert.strictEqual(
-        res.status,
-        400,
-        `Bad status code ${res.status}: ${body}`
-      )
-    })
-    it('registration with correct invitation code succeeds', async () => {
-      const username = 'testusergoodcode1'
-      const password = 'testpasswordgoodcode1'
-      const res = await fetch(`https://localhost:${MAIN_PORT}/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: querystring.stringify({
-          username,
-          password,
-          confirmation: password,
-          invitecode: CODE
-        })
-      })
-      const body = await res.text()
-      assert.strictEqual(
-        res.status,
-        200,
-        `Bad status code ${res.status}: ${body}`
-      )
-      assert.strictEqual(
-        res.headers.get('Content-Type'),
-        'text/html; charset=utf-8'
-      )
-      assert(body.includes('Registered'))
-      assert(body.includes(username))
-      assert(body.match('<span class="token">.+?</span>'))
     })
   })
 
@@ -4670,73 +5992,6 @@ describe('onepage.pub', () => {
         res.status >= 400 && res.status < 500,
         `Bad status code ${res.status}: ${await res.text()}`
       )
-    })
-  })
-
-  describe('Proxy mode', () => {
-    let process = null
-    before(async () => {
-      process = await startServer(THIRD_PORT, {
-        OPP_ORIGIN: 'https://social.example'
-      })
-    })
-    after(async () => {
-      process.kill('SIGTERM')
-    })
-    it('responds to HTTP requests', async () => {
-      const res = await fetch(`http://localhost:${THIRD_PORT}/`)
-      assert.strictEqual(res.status, 200)
-    })
-    it('uses origin URLs for server ID', async () => {
-      const res = await fetch(`http://localhost:${THIRD_PORT}/`, {
-        headers: { Accept: 'application/activity+json' }
-      })
-      const json = await res.json()
-      assert.strictEqual(json.id, 'https://social.example/')
-    })
-    it('can register a user', async () => {
-      const username = 'proxyuser1'
-      const password = 'proxypassword1'
-      const reg = await fetch(`http://localhost:${THIRD_PORT}/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: querystring.stringify({
-          username,
-          password,
-          confirmation: password
-        })
-      })
-      const text = await reg.text()
-      assert.ok(text.match(/<span class="token">(.*?)<\/span>/))
-      assert.ok(reg.headers.get('Set-Cookie'))
-    })
-    it('readiness endpoint works', async () => {
-      const res = await fetch(`http://localhost:${THIRD_PORT}/ready`)
-      assert.strictEqual(res.status, 200)
-    })
-    it('liveness endpoint works', async () => {
-      const res = await fetch(`http://localhost:${THIRD_PORT}/live`)
-      assert.strictEqual(res.status, 200)
-    })
-  })
-
-  describe('Version in footer', () => {
-    it('version in main page footer', async () => {
-      const res = await fetch(`https://localhost:${MAIN_PORT}/`)
-      const body = await res.text()
-      assert.match(body, /<span class="version">.+?<\/span>/)
-    })
-
-    it('version in registration page footer', async () => {
-      const res = await fetch(`https://localhost:${MAIN_PORT}/register`)
-      const body = await res.text()
-      assert.match(body, /<span class="version">.+?<\/span>/)
-    })
-
-    it('version in login page footer', async () => {
-      const res = await fetch(`https://localhost:${MAIN_PORT}/login`)
-      const body = await res.text()
-      assert.match(body, /<span class="version">.+?<\/span>/)
     })
   })
 
@@ -5185,413 +6440,6 @@ describe('onepage.pub', () => {
     })
   })
 
-  describe('Upload files', () => {
-    let actor = null
-    let token = null
-    let implicitCreate = null
-    let explicitCreate = null
-    let token2 = null
-
-    before(async () => {
-      [actor, token] = await registerActor();
-      [, token2] = await registerActor()
-    })
-
-    it('has an uploadMedia endpoint', async () => {
-      assert.ok(actor.endpoints.uploadMedia)
-    })
-
-    it('can upload a file with implicit Create', async () => {
-      const formData = new FormData()
-
-      const jsonPayload = JSON.stringify({
-        to: [actor.followers],
-        type: 'Image',
-        name: 'test.png',
-        summaryMap: { en: 'An image with the word "test"' }
-      })
-      const jsonBlob = new Blob([jsonPayload], {
-        type: 'application/activity+json'
-      })
-      formData.append('object', jsonBlob)
-
-      // Add image/png file
-      const imageFile = fs.readFileSync('test.png')
-      const imageBlob = new Blob([imageFile], { type: 'image/png' })
-      formData.append('file', imageBlob, 'test.png')
-
-      // POST request with fetch
-      const res = await fetch(actor.endpoints.uploadMedia, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`
-        },
-        body: formData
-      })
-      const resBody = await res.text()
-      assert.ok(
-        res.status >= 200 && res.status < 300,
-        `Bad status ${res.status}: ${resBody}`
-      )
-      implicitCreate = res.headers.get('Location')
-      assert.ok(implicitCreate)
-    })
-
-    it('can upload a file with explicit Create', async () => {
-      const formData = new FormData()
-
-      const jsonPayload = JSON.stringify({
-        type: 'Create',
-        to: [actor.followers],
-        object: {
-          type: 'Image',
-          name: 'test.png',
-          summaryMap: { en: 'An image with the word "test"' }
-        }
-      })
-      const jsonBlob = new Blob([jsonPayload], {
-        type: 'application/activity+json'
-      })
-      formData.append('object', jsonBlob)
-
-      // Add image/png file
-      const imageFile = fs.readFileSync('test.png')
-      const imageBlob = new Blob([imageFile], { type: 'image/png' })
-      formData.append('file', imageBlob, 'test.png')
-
-      // POST request with fetch
-      const res = await fetch(actor.endpoints.uploadMedia, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`
-        },
-        body: formData
-      })
-      const resBody = await res.text()
-      assert.ok(
-        res.status >= 200 && res.status < 300,
-        `Bad status ${res.status}: ${resBody}`
-      )
-      explicitCreate = res.headers.get('Location')
-      assert.ok(explicitCreate)
-    })
-
-    it('can find the implicit Create in the outbox', async () => {
-      assert.ok(implicitCreate)
-      assert.ok(isInStream(actor.outbox, implicitCreate, token))
-    })
-
-    it('can find the explicit Create in the outbox', async () => {
-      assert.ok(explicitCreate)
-      assert.ok(isInStream(actor.outbox, explicitCreate, token))
-    })
-
-    it('can get the implicitly created file', async () => {
-      assert.ok(implicitCreate)
-      const act = await getObject(implicitCreate, token)
-      assert.strictEqual(typeof act.object.url, 'object')
-      assert.strictEqual(typeof act.object.url.href, 'string')
-      const res = await fetch(act.object.url.href, {
-        headers: {
-          Authorization: `Bearer ${token}`
-        }
-      })
-      const buffer = await res.arrayBuffer()
-      assert.ok(
-        res.status >= 200 && res.status < 300,
-        `Bad status ${res.status}`
-      )
-      assert.ok(buffer.byteLength > 0)
-    })
-
-    it('can get the explicitly created file', async () => {
-      assert.ok(explicitCreate)
-      const act = await getObject(explicitCreate, token)
-      assert.strictEqual(typeof act.object.url, 'object')
-      assert.strictEqual(typeof act.object.url.href, 'string')
-      const res = await fetch(act.object.url.href, {
-        headers: {
-          Authorization: `Bearer ${token}`
-        }
-      })
-      const buffer = await res.arrayBuffer()
-      assert.ok(
-        res.status >= 200 && res.status < 300,
-        `Bad status ${res.status}`
-      )
-      assert.ok(buffer.byteLength > 0)
-    })
-
-    it("can't get the file without a token", async () => {
-      assert.ok(implicitCreate)
-      const act = await getObject(implicitCreate, token)
-      assert.strictEqual(typeof act.object.url, 'object')
-      assert.strictEqual(typeof act.object.url.href, 'string')
-      const res = await fetch(act.object.url.href)
-      assert.strictEqual(res.status, 401)
-    })
-
-    it("can't get the file with an unauthorized token", async () => {
-      assert.ok(implicitCreate)
-      const act = await getObject(implicitCreate, token)
-      assert.strictEqual(typeof act.object.url, 'object')
-      assert.strictEqual(typeof act.object.url.href, 'string')
-      const res = await fetch(act.object.url.href, {
-        headers: {
-          Authorization: `Bearer ${token2}`
-        }
-      })
-      assert.strictEqual(res.status, 403)
-    })
-  })
-
-  describe('Create a collection', () => {
-    let actor = null
-    let token = null
-    let note1 = null
-    let note2 = null
-    let withItems = null
-    let noItems = null
-
-    before(async () => {
-      [actor, token] = await registerActor()
-      const createNote = await doActivity(actor, token, {
-        type: 'Create',
-        to: [PUBLIC],
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, World!'
-          }
-        }
-      })
-      note1 = createNote.object
-      const createNote2 = await doActivity(actor, token, {
-        type: 'Create',
-        to: [PUBLIC],
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, World, again!'
-          }
-        }
-      })
-      note2 = createNote2.object
-      withItems = (
-        await doActivity(actor, token, {
-          type: 'Create',
-          to: [PUBLIC],
-          object: {
-            type: 'Collection',
-            items: [note1.id]
-          }
-        })
-      ).object
-      noItems = (
-        await doActivity(actor, token, {
-          type: 'Create',
-          to: [PUBLIC],
-          object: {
-            type: 'Collection'
-          }
-        })
-      ).object
-    })
-
-    it('can get a collection with items', async () => {
-      const collection = await getObject(withItems.id, token)
-      assert.ok(collection.items)
-      assert.strictEqual(collection.items.length, 1)
-      assert.strictEqual(collection.items[0].id, note1.id)
-    })
-
-    it('can get a collection without items', async () => {
-      const collection = await getObject(noItems.id, token)
-      assert.ok(collection)
-      assert.ok(collection.first)
-      const collectionPage = await getObject(collection.first.id, token)
-      assert.ok(collectionPage)
-      assert.ok(collectionPage.items)
-      assert.strictEqual(collectionPage.items.length, 0)
-    })
-
-    it('can add an item to an initialized collection', async () => {
-      await doActivity(actor, token, {
-        type: 'Add',
-        object: note2.id,
-        target: withItems.id
-      })
-      assert.ok(await isInStream(withItems, note2, token))
-    })
-
-    it('can remove an item from an initialized collection', async () => {
-      await doActivity(actor, token, {
-        type: 'Remove',
-        object: note2.id,
-        target: withItems.id
-      })
-      assert.ok(!(await isInStream(withItems, note2, token)))
-    })
-
-    it('can add an item to an uninitialized collection', async () => {
-      await doActivity(actor, token, {
-        type: 'Add',
-        object: note2.id,
-        target: noItems.id
-      })
-      assert.ok(await isInStream(noItems, note2, token))
-    })
-
-    it('can remove an item from an uninitialized collection', async () => {
-      await doActivity(actor, token, {
-        type: 'Remove',
-        object: note2.id,
-        target: noItems.id
-      })
-      assert.ok(!(await isInStream(noItems, note2, token)))
-    })
-  })
-
-  describe('Inbox overflow', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let firstAct = null
-    let lastAct = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor()
-      firstAct = await doActivity(actor2, token2, {
-        to: [actor1.id],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: `Hello, ${actor1.name}! first`
-          }
-        }
-      })
-      await settle(MAIN_PORT)
-      for (let i = 0; i < 23; i++) {
-        await doActivity(actor2, token2, {
-          to: [actor1.id],
-          type: 'Create',
-          object: {
-            type: 'Note',
-            contentMap: {
-              en: `Hello, ${actor1.name}! ${i}`
-            }
-          }
-        })
-      }
-      await settle(MAIN_PORT)
-      lastAct = await doActivity(actor2, token2, {
-        to: [actor1.id],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: `Hello, ${actor1.name}! last`
-          }
-        }
-      })
-      await settle(MAIN_PORT)
-    })
-    it('actor has items in the inbox', async () => {
-      const inbox = await getObject(actor1.inbox, token1)
-      assert.strictEqual(inbox.totalItems, 25)
-    })
-    it('first page in the inbox has members', async () => {
-      const inbox = await getObject(actor1.inbox, token1)
-      const firstPage = await getObject(inbox.first.id, token1)
-      assert.ok(firstPage.orderedItems)
-      assert.strictEqual(firstPage.orderedItems.length, 5)
-    })
-    it('last page in the inbox has members', async () => {
-      const inbox = await getObject(actor1.inbox, token1)
-      const lastPage = await getObject(inbox.last.id, token1)
-      assert.ok(lastPage.orderedItems)
-      assert.strictEqual(lastPage.orderedItems.length, 20)
-      assert.strictEqual(lastPage.orderedItems[19].id, firstAct.id)
-    })
-    it('first activity is in the inbox', async () => {
-      assert.ok(await isInStream(actor1.inbox, firstAct, token1))
-    })
-    it('last activity is in the inbox', async () => {
-      assert.ok(await isInStream(actor1.inbox, lastAct, token1))
-    })
-  })
-
-  describe('Create copies addressees to object', () => {
-    let actor1 = null
-    let token1 = null
-    let note = null
-
-    before(async () => {
-      [actor1, token1] = await registerActor()
-      const create = await doActivity(actor1, token1, {
-        to: [PUBLIC],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, World!'
-          }
-        }
-      })
-      note = create.object
-      await settle(MAIN_PORT)
-    })
-
-    it('note has addressees', async () => {
-      assert.ok(note.to)
-      assert.strictEqual(note.to.length, 1)
-      assert.strictEqual(idOf(note.to[0]), PUBLIC)
-    })
-
-    it('retrieved has addressees', async () => {
-      const retrieved = await getObject(note.id, token1)
-      assert.ok(retrieved.to)
-      assert.strictEqual(retrieved.to.length, 1)
-      assert.strictEqual(idOf(retrieved.to[0]), PUBLIC)
-    })
-  })
-
-  describe('Create copies addressees from object', () => {
-    let actor1 = null
-    let token1 = null
-    let create = null
-
-    before(async () => {
-      [actor1, token1] = await registerActor()
-      create = await doActivity(actor1, token1, {
-        type: 'Create',
-        object: {
-          to: [PUBLIC],
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, World!'
-          }
-        }
-      })
-      await settle(MAIN_PORT)
-    })
-
-    it('create has addressees', async () => {
-      assert.ok(create.to)
-      assert.strictEqual(create.to.length, 1)
-      assert.strictEqual(idOf(create.to[0]), PUBLIC)
-    })
-
-    it('retrieved has addressees', async () => {
-      const retrieved = await getObject(create.id, token1)
-      assert.ok(retrieved.to)
-      assert.strictEqual(retrieved.to.length, 1)
-      assert.strictEqual(idOf(retrieved.to[0]), PUBLIC)
-    })
-  })
-
   describe('Like uncached object', () => {
     let actor1 = null
     let token1 = null
@@ -5630,237 +6478,6 @@ describe('onepage.pub', () => {
     })
   })
 
-  describe('Root object public key', () => {
-    it('Root object has a valid key', async () => {
-      const id = `https://localhost:${MAIN_PORT}/`
-      const res = await fetch(`https://localhost:${MAIN_PORT}/`, {
-        headers: {
-          Accept:
-            'application/activity+json,application/ld+json,application/json'
-        }
-      })
-      const obj = await res.json()
-      assert(res.ok)
-      assert(obj.publicKey)
-      assert.strictEqual(typeof obj.publicKey, 'object')
-      assert.strictEqual(typeof obj.publicKey.id, 'string')
-      assert.strictEqual(typeof obj.publicKey.type, 'string')
-      assert.strictEqual(obj.publicKey.type, 'CryptographicKey')
-      assert.strictEqual(typeof obj.publicKey.owner, 'string')
-      assert.strictEqual(obj.publicKey.owner, id)
-      assert.strictEqual(typeof obj.publicKey.publicKeyPem, 'string')
-      assert.match(obj.publicKey.publicKeyPem, /^-----BEGIN PUBLIC KEY-----/)
-    })
-    it('Root object key can be retrieved', async () => {
-      const id = `https://localhost:${MAIN_PORT}/`
-      const res = await fetch(id, {
-        headers: {
-          Accept:
-            'application/activity+json,application/ld+json,application/json'
-        }
-      })
-      assert(res.ok)
-      const obj = await res.json()
-      assert(obj.publicKey)
-      assert(obj.publicKey.id)
-      const keyId = obj.publicKey.id
-      const keyRes = await fetch(keyId, {
-        headers: {
-          Accept:
-            'application/activity+json,application/ld+json,application/json'
-        }
-      })
-      assert(keyRes.ok)
-      const keyObj = await keyRes.json()
-      assert.strictEqual(typeof keyObj, 'object')
-      assert.strictEqual(typeof keyObj.id, 'string')
-      assert.strictEqual(keyObj.id, keyId)
-      assert.strictEqual(typeof keyObj.type, 'string')
-      assert.strictEqual(keyObj.type, 'CryptographicKey')
-      assert.strictEqual(typeof keyObj.owner, 'string')
-      assert.strictEqual(keyObj.owner, id)
-      assert.strictEqual(typeof keyObj.publicKeyPem, 'string')
-      assert.match(keyObj.publicKeyPem, /^-----BEGIN PUBLIC KEY-----/)
-    })
-  })
-
-  describe('Actor has webfinger property', () => {
-    let actor1 = null
-    before(async () => {
-      [actor1] = await registerActor()
-    })
-    it('Actor has webfinger property', async () => {
-      const obj = await getObject(actor1.id)
-      assert.strictEqual(typeof obj, 'object')
-      assert('@context' in obj)
-      assert(Array.isArray(obj['@context']))
-      assert(
-        obj['@context'].includes(
-          'https://purl.archive.org/socialweb/webfinger'
-        )
-      )
-      assert('webfinger' in obj)
-      assert.strictEqual(typeof obj.webfinger, 'string')
-      assert.strictEqual(
-        obj.webfinger,
-        `${actor1.preferredUsername}@localhost:${MAIN_PORT}`
-      )
-    })
-  })
-
-  describe('Actor has miscellany context', () => {
-    let actor1 = null
-    before(async () => {
-      [actor1] = await registerActor()
-    })
-    it('Actor has miscellany context', async () => {
-      const obj = await getObject(actor1.id)
-      assert.strictEqual(typeof obj, 'object')
-      assert('@context' in obj)
-      assert(Array.isArray(obj['@context']))
-      assert(
-        obj['@context'].includes(
-          'https://purl.archive.org/socialweb/miscellany'
-        )
-      )
-    })
-  })
-
-  describe('Actor has CORS headers', () => {
-    let actor1 = null
-    before(async () => {
-      [actor1] = await registerActor()
-    })
-    it('Actor has CORS headers', async () => {
-      const headers = {
-        accept: 'application/activity+json'
-      }
-      const res = await fetch(actor1.id, {
-        headers
-      })
-      assert.strictEqual(200, res.status)
-      assert.strictEqual(res.headers.get('Access-Control-Allow-Origin'), '*')
-    })
-  })
-
-  describe('@context is first property', () => {
-    let actor1 = null
-    before(async () => {
-      [actor1] = await registerActor()
-    })
-    it('@context is first property', async () => {
-      const headers = {
-        accept: 'application/activity+json'
-      }
-      const res = await fetch(actor1.id, {
-        headers
-      })
-      assert.strictEqual(200, res.status)
-      const output = await res.text()
-      assert.match(output, /^{\s*"@context":/)
-    })
-  })
-
-  describe('User collections have correct addressees', () => {
-    let actor1 = null
-    let token1 = null
-    let token2 = null
-    let outbox = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [, token2] = await registerActor()
-      for (let i = 0; i < 23; i++) {
-        await doActivity(actor1, token1, {
-          to: [PUBLIC],
-          type: 'Create',
-          object: {
-            type: 'Note',
-            contentMap: {
-              en: `Hello, World! (iteration ${i})`
-            }
-          }
-        })
-      }
-      await settle(MAIN_PORT)
-    })
-    it('Collection has correct addressees', async () => {
-      outbox = await getObject(actor1.outbox, token1)
-      assert.strictEqual(outbox.to.length, 1)
-      assert.strictEqual(idOf(outbox.to[0]), PUBLIC)
-    })
-    it('First collection page has correct addressees', async () => {
-      const firstPage = await getObject(outbox.first.id, token1)
-      assert.strictEqual(firstPage.to.length, 1)
-      assert.strictEqual(idOf(firstPage.to[0]), PUBLIC)
-    })
-    it('Last collection page has correct addressees', async () => {
-      const firstPage = await getObject(outbox.last.id, token1)
-      assert.strictEqual(firstPage.to.length, 1)
-      assert.strictEqual(idOf(firstPage.to[0]), PUBLIC)
-    })
-    it('Other actor can get outbox', async () => {
-      const outbox = await getObject(actor1.outbox, token2)
-      assert.strictEqual(outbox.totalItems, 23)
-    })
-    it('Other actor can get first outbox page', async () => {
-      const outbox = await getObject(actor1.outbox, token2)
-      const firstPage = await getObject(outbox.first.id, token2)
-      assert.ok(firstPage)
-    })
-    it('Other actor can get last outbox page', async () => {
-      const outbox = await getObject(actor1.outbox, token2)
-      const lastPage = await getObject(outbox.last.id, token2)
-      assert.ok(lastPage)
-    })
-    it('Unauthenticated user can get outbox', async () => {
-      const outbox = await getObject(actor1.outbox)
-      assert.strictEqual(outbox.totalItems, 23)
-    })
-    it('Unauthenticated user can get first outbox page', async () => {
-      const outbox = await getObject(actor1.outbox)
-      const firstPage = await getObject(outbox.first.id)
-      assert.ok(firstPage)
-    })
-    it('Unauthenticated user can get last outbox page', async () => {
-      const outbox = await getObject(actor1.outbox)
-      const lastPage = await getObject(outbox.last.id)
-      assert.ok(lastPage)
-    })
-  })
-  describe('CORS headers for HEAD', async () => {
-    let actor1 = null
-    before(async () => {
-      [actor1] = await registerActor()
-      await settle(MAIN_PORT)
-    })
-    it('HEAD request has liberal CORS headers', async () => {
-      const res = await fetch(actor1.id, {
-        method: 'HEAD'
-      })
-      assert.ok(res.ok)
-      assert.strictEqual(res.status, 200)
-      assert.ok(res.headers.get('Access-Control-Allow-Origin'))
-      assert.strictEqual(res.headers.get('Access-Control-Allow-Origin'), '*')
-    })
-  })
-  describe('Webfinger for server', async () => {
-    it('handles Webfinger requests for the server', async () => {
-      const wf = `acct:localhost:${MAIN_PORT}@localhost:${MAIN_PORT}`
-      const res = await fetch(
-        `https://localhost:${MAIN_PORT}/.well-known/webfinger?resource=${wf}`
-      )
-      assert.strictEqual(res.status, 200)
-      assert.strictEqual(
-        res.headers.get('Content-Type'),
-        'application/jrd+json; charset=utf-8'
-      )
-      const obj = await res.json()
-      assert.strictEqual(obj.subject, wf)
-      assert.strictEqual(obj.links[0].rel, 'self')
-      assert.strictEqual(obj.links[0].type, 'application/activity+json')
-      assert.strictEqual(obj.links[0].href, `https://localhost:${MAIN_PORT}/`)
-    })
-  })
   describe('Stats headers', async () => {
     let actor1 = null
     let token1 = null
@@ -5957,32 +6574,7 @@ describe('onepage.pub', () => {
       assert.ok(timing.http.count)
     })
   })
-  describe('Webfinger for actor ids', () => {
-    let actor = null
-    before(async () => {
-      [actor] = await registerActor()
-    })
-    it('can get information about a user', async () => {
-      const res = await fetch(
-        `https://localhost:${MAIN_PORT}/.well-known/webfinger?resource=${actor.id}`
-      )
-      assert.strictEqual(res.status, 200)
-      assert.strictEqual(
-        res.headers.get('Content-Type'),
-        'application/jrd+json; charset=utf-8'
-      )
-      const obj = await res.json()
-      assert.strictEqual(
-        obj.subject,
-        `acct:${actor.preferredUsername}@localhost:${MAIN_PORT}`
-      )
-      assert.strictEqual(obj.links[0].rel, 'self')
-      assert.strictEqual(obj.links[0].type, 'application/activity+json')
-      assert(
-        obj.links[0].href = actor.id
-      )
-    })
-  })
+
   describe('Link types', () => {
     let actor1 = null
     let token1 = null
@@ -6195,192 +6787,6 @@ describe('onepage.pub', () => {
         assert.equal(object.tag[1].name, actor3.preferredUsername)
         assert.equal(object.tag[1].href, actor3.id)
       })
-  })
-  describe('Cache bad fetches', async () => {
-    let actor1
-    let token1
-    const badId = `http://localhost:${BAD_PORT}/object/znpNn5glv8_x8gCQ1iRXq`
-    before(async () => {
-      [actor1, token1] = await registerActor()
-    })
-    it('fails for a bad id', async () => {
-      const results = await getProxy(badId, actor1, token1)
-      assert.ok(!results)
-    })
-    it('fails again for the same id', async () => {
-      const results = await getProxy(badId, actor1, token1)
-      assert.ok(!results)
-    })
-  })
-  describe('Problem details for errors', async () => {
-    it('returns problem details for a missing route', async () => {
-      const url = `https://localhost:${MAIN_PORT}/foo/bar/baz`
-      const res = await fetch(url)
-      assert.strictEqual(res.status, 404)
-      const contentType = res.headers.get('Content-Type').split(';')[0].trim()
-      assert.strictEqual(contentType, 'application/problem+json')
-      const body = await res.json()
-      assert.ok(body)
-      assert.strictEqual(typeof body, 'object')
-      assert.notEqual(body, null)
-      assert.strictEqual(body.type, 'about:blank')
-      assert.strictEqual(body.title, 'Not Found')
-      assert.strictEqual(body.status, 404)
-      assert.ok(body.detail)
-      assert.ok(!body.instance)
-    })
-    it('returns problem details for a failed object lookup', async () => {
-      const url = `https://localhost:${MAIN_PORT}/note/doesnotexist`
-      const res = await fetch(url)
-      assert.strictEqual(res.status, 404)
-      const contentType = res.headers.get('Content-Type').split(';')[0].trim()
-      assert.strictEqual(contentType, 'application/problem+json')
-      const body = await res.json()
-      assert.ok(body)
-      assert.strictEqual(typeof body, 'object')
-      assert.notEqual(body, null)
-      assert.strictEqual(body.type, 'about:blank')
-      assert.strictEqual(body.title, 'Not Found')
-      assert.strictEqual(body.status, 404)
-      assert.ok(body.detail)
-      assert.ok(!body.instance)
-    })
-  })
-  describe('OAuth discovery endpoint', async () => {
-    it('returns an OAuth discovery document', async () => {
-      const url = `https://localhost:${MAIN_PORT}/.well-known/oauth-authorization-server`
-      const res = await fetch(url)
-      assert.strictEqual(res.status, 200)
-      const contentType = res.headers.get('Content-Type').split(';')[0].trim()
-      assert.strictEqual(contentType, 'application/json')
-      const body = await res.json()
-      assert.ok(body)
-      assert.strictEqual(typeof body, 'object')
-      assert.notEqual(body, null)
-      assert.strictEqual(body.issuer, `https://localhost:${MAIN_PORT}`)
-      assert.strictEqual(
-        body.authorization_endpoint,
-        `https://localhost:${MAIN_PORT}/endpoint/oauth/authorize`
-      )
-      assert.strictEqual(
-        body.token_endpoint,
-        `https://localhost:${MAIN_PORT}/endpoint/oauth/token`
-      )
-      assert.ok(Array.isArray(body.scopes_supported))
-      assert.ok(body.scopes_supported.includes('read'))
-      assert.ok(body.scopes_supported.includes('write'))
-      assert.ok(Array.isArray(body.response_types_supported))
-      assert.ok(body.response_types_supported.includes('code'))
-      assert.ok(Array.isArray(body.grant_types_supported))
-      assert.ok(body.grant_types_supported.includes('authorization_code'))
-      assert.ok(body.grant_types_supported.includes('refresh_token'))
-      assert.ok(Array.isArray(body.code_challenge_methods_supported))
-      assert.ok(body.code_challenge_methods_supported.includes('S256'))
-      assert.ok(Array.isArray(body.token_endpoint_auth_methods_supported))
-      assert.ok(body.token_endpoint_auth_methods_supported.includes('none'))
-    })
-  })
-  describe('OAuth client registration endpoint', async () => {
-    let clientId = null
-    it(
-      'has client registration endpoint in OAuth discovery document',
-      async () => {
-        const url = `https://localhost:${MAIN_PORT}/.well-known/oauth-authorization-server`
-        const res = await fetch(url)
-        assert.strictEqual(res.status, 200)
-        const contentType = res.headers.get('Content-Type').split(';')[0].trim()
-        assert.strictEqual(contentType, 'application/json')
-        const body = await res.json()
-        assert.ok(body)
-        assert.strictEqual(typeof body, 'object')
-        assert.notEqual(body, null)
-        assert.strictEqual(
-          body.registration_endpoint,
-          `https://localhost:${MAIN_PORT}/endpoint/oauth/registration`
-        )
-      }
-    )
-    it('can register a new OAuth client', async () => {
-      const url = `https://localhost:${MAIN_PORT}/endpoint/oauth/registration`
-      const args = {
-        redirect_uris: [REDIRECT_URI],
-        grant_types: ['authorization_code', 'refresh_token'],
-        response_types: ['code'],
-        scope: ['read', 'write'],
-        client_name: defaultClient.nameMap.en,
-        token_endpoint_auth_method: 'none',
-        software_id: SOFTWARE_ID,
-        software_version: SOFTWARE_VERSION
-      }
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json'
-        },
-        body: JSON.stringify(args)
-      })
-      const bodyText = await res.text()
-      assert.strictEqual(res.status, 201, `Error registering client: ${bodyText}`)
-      const contentType = res.headers.get('Content-Type').split(';')[0].trim()
-      assert.strictEqual(contentType, 'application/json')
-      const body = JSON.parse(bodyText)
-      assert.ok(body.client_id)
-      assert.doesNotThrow(() => URL.parse(body.client_id))
-      clientId = body.client_id
-    })
-    it('returns an Application ActivityPub id', async () => {
-      assert.ok(clientId)
-      const res = await fetch(clientId, {
-        headers: {
-          Accept: AS2_MEDIA_TYPE
-        }
-      })
-      assert.strictEqual(res.status, 200)
-      const body = await res.json()
-      assert.strictEqual(body.id, clientId)
-      assert.strictEqual(body.name, defaultClient.nameMap.en)
-      assert.strictEqual(body.redirectURI, REDIRECT_URI)
-    })
-  })
-
-  describe('ActivityPub universal client ID', async () => {
-    let actor = null
-    before(async () => {
-      [actor] = await registerActor()
-    })
-    it(
-      'has ActivityPub universal client ID flag in OAuth discovery document',
-      async () => {
-        const url = `https://localhost:${MAIN_PORT}/.well-known/oauth-authorization-server`
-        const res = await fetch(url)
-        assert.strictEqual(res.status, 200)
-        const contentType = res.headers.get('Content-Type').split(';')[0].trim()
-        assert.strictEqual(contentType, 'application/json')
-        const body = await res.json()
-        assert.ok(body)
-        assert.strictEqual(typeof body, 'object')
-        assert.notEqual(body, null)
-        assert.strictEqual(
-          body.activitypub_universal_client_id,
-          true
-        )
-      }
-    )
-    it(
-      'has ActivityPub universal client ID flag on actor',
-      async () => {
-        assert.strictEqual(actor.universalClientID, true)
-      }
-    )
-    it('has the oauth @context on the actor', () => {
-      assert(actor['@context'])
-      assert(
-        actor['@context'].includes(
-          'https://purl.archive.org/socialweb/oauth/1.1'
-        )
-      )
-    })
   })
 
   describe('OAuth Client ID Metadata Document (CIMD)', async () => {
@@ -6634,38 +7040,6 @@ describe('onepage.pub', () => {
 
     it("appears in the addressee's inbox", async () => {
       assert(await isInStream(actor.inbox, remoteActivity, token))
-    })
-  })
-
-  describe('Local reply to an unfetchable note', () => {
-    let actor = null
-    let token = null
-    let createReply = null
-
-    before(async () => {
-      [actor, token] = await registerActor()
-    })
-
-    it('can post a reply to an unfetchable note', async () => {
-      createReply = await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        to: [actor.followers],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'A reply to a note that cannot be fetched'
-          },
-          inReplyTo: `https://localhost:${BAD_PORT}/user/nonexistent/note/2`
-        }
-      })
-      assert.ok(createReply)
-      assert.ok(createReply.object)
-      assert.ok(createReply.object.id)
-    })
-
-    it("appears in the actor's outbox", async () => {
-      assert(await isInStream(actor.outbox, createReply, token))
     })
   })
 
@@ -7579,230 +7953,6 @@ describe('onepage.pub', () => {
           remoteInReplyTo.contentMap.en
         )
       })
-    })
-  })
-
-  describe('Local collection page with item addressed to unfetchable remote actor', () => {
-    let actor = null
-    let token = null
-    let note = null
-    let collectionPage = null
-    const unfetchableActor = `https://localhost:${BAD_PORT}/actor`
-
-    before(async () => {
-      [actor, token] = await registerActor()
-      actor = await getObject(actor.id, token)
-      const createNote = await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        to: [
-          PUBLIC,
-          unfetchableActor
-        ],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'A local note addressed to an unfetchable remote actor'
-          }
-        }
-      })
-      note = createNote.object
-      collectionPage = await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        to: PUBLIC,
-        type: 'Create',
-        object: {
-          type: 'OrderedCollectionPage',
-          orderedItems: [note.id],
-          nameMap: {
-            en: 'Collection page with item addressed to unfetchable remote actor'
-          }
-        }
-      })
-    })
-
-    it('can get the collection page without failing', async () => {
-      const object = await getObject(collectionPage.object.id, token)
-      assert.strictEqual(object.id, collectionPage.object.id)
-      assert.ok(Array.isArray(object.orderedItems))
-      assert.strictEqual(object.orderedItems.length, 1)
-      assert.strictEqual(object.orderedItems[0].id, note.id)
-    })
-  })
-
-  describe('seekItem', () => {
-    let actor, token, note, privateActivity, missingItem, customCollection
-    let outboxPages
-
-    const seek = async (collection, item, principal = token) => {
-      assert.strictEqual(typeof collection.seekItem, 'string')
-      const url = new URL(collection.seekItem)
-      assert.strictEqual(url.protocol, 'https:')
-      url.searchParams.set('item', idOf(item))
-      return fetch(url, {
-        redirect: 'manual',
-        headers: {
-          Accept: AS2,
-          ...(principal ? { Authorization: `Bearer ${principal}` } : {})
-        }
-      })
-    }
-
-    const assertRedirect = (res, page) => {
-      assert.ok([307, 308].includes(res.status), `Expected redirect, got ${res.status}`)
-      assert.strictEqual(res.headers.get('Location'), idOf(page))
-    }
-
-    const assertNotFound = async (res) => {
-      assert.strictEqual(res.status, 404)
-      assert.match(res.headers.get('Content-Type'), /^application\/problem\+json(?:;|$)/)
-      assert.strictEqual((await res.json()).status, 404)
-      assert.strictEqual(res.headers.get('Location'), null)
-    }
-
-    const assertDiscovery = (collection) => {
-      assert.strictEqual(typeof collection.seekItem, 'string')
-      assert.strictEqual(new URL(collection.seekItem).protocol, 'https:')
-      const contexts = [].concat(collection['@context'])
-      assert.ok(contexts.some((context) =>
-        typeof context === 'string' &&
-        /^https:\/\/purl\.archive\.org\/socialweb\/seekitem(?:\/1(?:\.0(?:\.0)?)?)?$/.test(context)
-      ), 'Expected the seekItem extension context')
-    }
-
-    before(async () => {
-      [actor, token] = await registerActor()
-      note = (await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        type: 'Create',
-        to: PUBLIC,
-        object: { type: 'Note', content: 'A note for seekItem tests' }
-      })).object
-      customCollection = (await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        type: 'Create',
-        to: PUBLIC,
-        object: { type: 'Collection', name: 'Seekable collection' }
-      })).object
-      missingItem = (await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        type: 'Create',
-        to: PUBLIC,
-        object: { type: 'Note', content: 'Not a member of the tested collections' }
-      })).object
-      privateActivity = await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        type: 'IntransitiveActivity',
-        to: idOf(actor.followers)
-      })
-      for (let i = 0; i < 45; i++) {
-        await doActivity(actor, token, {
-          '@context': AS2_CONTEXT,
-          type: 'IntransitiveActivity',
-          to: PUBLIC
-        })
-      }
-      await settle()
-      outboxPages = []
-      const outbox = await getObject(idOf(actor.outbox), token)
-      for (let ref = outbox.first; ref;) {
-        const page = await getObject(idOf(ref), token)
-        outboxPages.push(page)
-        ref = page.next
-      }
-      assert.ok(outboxPages.length >= 3, 'Expected at least three outbox pages')
-    })
-
-    for (const property of [
-      'inbox', 'outbox', 'followers', 'following', 'liked',
-      'pendingFollowing', 'pendingFollowers', 'blocked'
-    ]) {
-      it(`advertises seekItem on the actor's ${property}`, async () => {
-        assertDiscovery(await getObject(idOf(actor[property]), token))
-      })
-    }
-
-    for (const property of ['replies', 'likes', 'shares']) {
-      it(`advertises seekItem on a Note's ${property}`, async () => {
-        assertDiscovery(await getObject(idOf(note[property]), token))
-      })
-    }
-
-    for (const position of ['first', 'middle', 'last']) {
-      it(`finds an activity on the ${position} outbox page`, async () => {
-        const index = position === 'first'
-          ? 0
-          : position === 'last'
-            ? outboxPages.length - 1
-            : Math.floor(outboxPages.length / 2)
-        const page = outboxPages[index]
-        const item = page.orderedItems.find((item) => idOf(item) !== privateActivity.id)
-        assert.ok(item, 'Expected a public activity on the page')
-        const outbox = await getObject(idOf(actor.outbox), token)
-        assertRedirect(await seek(outbox, item), page)
-      })
-    }
-
-    it('returns 404 for a readable object that is not an outbox member', async () => {
-      await getObject(idOf(missingItem), token)
-      const outbox = await getObject(idOf(actor.outbox), token)
-      await assertNotFound(await seek(outbox, missingItem))
-    })
-
-    it('hides membership of an inbox the anonymous principal cannot read', async () => {
-      const inbox = await getObject(idOf(actor.inbox), token)
-      const page = await getObject(idOf(inbox.first), token)
-      const item = page.orderedItems[0]
-      assert.ok(item)
-      assertRedirect(await seek(inbox, item), page)
-      await assertNotFound(await seek(inbox, item, null))
-    })
-
-    it('hides a followers-only activity in a public outbox from an anonymous principal', async () => {
-      const outbox = await getObject(idOf(actor.outbox), token)
-      const page = outboxPages.find((page) =>
-        page.orderedItems.some((item) => idOf(item) === privateActivity.id)
-      )
-      assert.ok(page)
-      await getObject(privateActivity.id, token)
-      const anonymous = await fetch(privateActivity.id, { headers: { Accept: AS2 } })
-      assert.ok([401, 403, 404].includes(anonymous.status))
-      assertRedirect(await seek(outbox, privateActivity), page)
-      await assertNotFound(await seek(outbox, privateActivity, null))
-    })
-
-    it('advertises seekItem on a user-created Collection', async () => {
-      const collection = await getObject(idOf(customCollection), token)
-      assert.ok(collection.first)
-      assertDiscovery(collection)
-    })
-
-    it('finds added items and stops finding a removed item while it remains readable', async () => {
-      for (const item of [note, missingItem]) {
-        await doActivity(actor, token, {
-          '@context': AS2_CONTEXT,
-          type: 'Add',
-          to: PUBLIC,
-          object: idOf(item),
-          target: idOf(customCollection)
-        })
-      }
-      const collection = await getObject(idOf(customCollection), token)
-      const page = await getObject(idOf(collection.first), token)
-      for (const item of [note, missingItem]) {
-        assert.ok(page.items.some((member) => idOf(member) === idOf(item)))
-        assertRedirect(await seek(collection, item), page)
-      }
-      await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        type: 'Remove',
-        to: PUBLIC,
-        object: idOf(note),
-        target: idOf(customCollection)
-      })
-      await getObject(idOf(note), token)
-      await assertNotFound(await seek(collection, note))
-      assertRedirect(await seek(collection, missingItem), page)
     })
   })
 })
