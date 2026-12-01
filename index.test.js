@@ -35,7 +35,6 @@ process.env.NODE_TLS_REJECT_UNAUTHORIZED = 0
 
 const MAIN_PORT = 50941 // V
 const REMOTE_PORT = 51996 // Cr
-const FIFTH_PORT = 58693 // Ni
 const BAD_PORT = 63546 // Cu
 
 const CLIENT_ID = 'https://client.example/client'
@@ -4258,6 +4257,728 @@ describe('Local API', () => {
       assert.match(body2, /<script src="\/popper\/popper.min.js"><\/script>/)
     })
   })
+  describe('OAuth clients', () => {
+    before(() => {
+      nock('https://client.example')
+        .persist()
+        .get('/client')
+        .reply(200, JSON.stringify(defaultClient), { 'Content-Type': AS2 })
+    })
+
+    after(async () => {
+      try {
+        await settle()
+      } finally {
+        nock.cleanAll()
+      }
+    })
+
+    describe('OAuth authorization endpoint', () => {
+      let actor = null
+      let cookie = null
+      let code = null
+      let csrfToken = null
+      let accessToken = null
+      let refreshToken = null
+      let accessToken2 = null
+      const scope = 'read write'
+      const state = 'teststate'
+      const codeVerifier = base64URLEncode(crypto.randomBytes(32))
+      const hash = crypto.createHash('sha256').update(codeVerifier).digest()
+      const codeChallenge = base64URLEncode(hash)
+
+      before(async () => {
+        [actor, , cookie] = await registerActor()
+      })
+
+      it('can get authorization form', async () => {
+        const authz = actor.endpoints.oauthAuthorizationEndpoint
+        const responseType = 'code'
+        const qs = querystring.stringify({
+          response_type: responseType,
+          client_id: CLIENT_ID,
+          redirect_uri: REDIRECT_URI,
+          scope,
+          state,
+          code_challenge_method: 'S256',
+          code_challenge: codeChallenge
+        })
+        const res = await request.get(`${localPath(authz)}?${qs}`)
+          .set('Cookie', cookie)
+        const body = res.text
+        assert.strictEqual(res.status, 200)
+        assert(body.includes('<form'))
+        assert(body.includes('submit'))
+        csrfToken = body.match(/name="csrf_token" value="(.+?)"/)[1]
+      })
+
+      it('can get authorization code', async () => {
+        const authz = actor.endpoints.oauthAuthorizationEndpoint
+        const res2 = await request.post(localPath(authz))
+          .type('form')
+          .set('Cookie', cookie)
+          .send({
+            csrf_token: csrfToken,
+            client_id: CLIENT_ID,
+            redirect_uri: REDIRECT_URI,
+            scope,
+            state,
+            code_challenge: codeChallenge
+          })
+          .redirects(0)
+        const body2 = res2.text
+        assert.strictEqual(
+          res2.status,
+          302,
+          `Bad status code ${res2.status}: ${body2}`
+        )
+        assert.ok(res2.headers.location)
+        const location = res2.headers.location
+        assert.strictEqual(
+          location.substring(0, REDIRECT_URI.length),
+          REDIRECT_URI
+        )
+        const locUrl = new URL(location)
+        code = locUrl.searchParams.get('code')
+        assert.ok(code)
+        const state2 = locUrl.searchParams.get('state')
+        assert.strictEqual(state2, state)
+      })
+
+      it('can get access code', async () => {
+        const tokUrl = actor.endpoints.oauthTokenEndpoint
+        const res3 = await request.post(localPath(tokUrl))
+          .type('form')
+          .send({
+            grant_type: 'authorization_code',
+            code,
+            redirect_uri: REDIRECT_URI,
+            code_verifier: codeVerifier,
+            client_id: CLIENT_ID
+          })
+        const body3 = res3.body
+        assert.strictEqual(
+          res3.status,
+          200,
+          `Bad status code ${res3.status}: ${body3}`
+        )
+        assert.strictEqual(
+          res3.headers['content-type'],
+          'application/json; charset=utf-8'
+        )
+        accessToken = body3.access_token
+        assert.ok(accessToken)
+        assert.strictEqual(body3.token_type, 'Bearer')
+        assert.ok(body3.scope)
+        assert.ok(body3.expires_in)
+        refreshToken = body3.refresh_token
+        assert.ok(refreshToken)
+      })
+
+      it('can use the access token to read', async () => {
+        const res = await request.get(localPath(actor.inbox))
+          .set('Authorization', `Bearer ${accessToken}`)
+        const body = res.body
+        assert.strictEqual(
+          res.status,
+          200,
+          `Bad status code ${res.status}: ${body}`
+        )
+      })
+
+      it('can use the access token to write', async () => {
+        const res = await request.post(localPath(actor.outbox))
+          .set('Content-Type', AS2)
+          .set('Authorization', `Bearer ${accessToken}`)
+          .send({
+            '@context': AS2_CONTEXT,
+            type: 'IntransitiveActivity'
+          })
+        const body = res.body
+        assert.strictEqual(
+          res.status,
+          201,
+          `Bad status code ${res.status}: ${body}`
+        )
+      })
+
+      it('can get access code with refresh token', async () => {
+        const tokUrl = actor.endpoints.oauthTokenEndpoint
+        const res = await request.post(localPath(tokUrl))
+          .type('form')
+          .send({
+            grant_type: 'refresh_token',
+            refresh_token: refreshToken,
+            scope
+          })
+        const body = res.body
+        assert.strictEqual(
+          res.headers['content-type'],
+          'application/json; charset=utf-8'
+        )
+        accessToken2 = body.access_token
+        assert.ok(accessToken2)
+        assert.strictEqual(body.token_type, 'Bearer')
+        assert.ok(body.scope)
+        assert.ok(body.expires_in)
+      })
+
+      it('can use the refreshed access token to read', async () => {
+        const res = await request.get(localPath(actor.inbox))
+          .set('Authorization', `Bearer ${accessToken2}`)
+        const body = res.body
+        assert.strictEqual(
+          res.status,
+          200,
+          `Bad status code ${res.status}: ${body}`
+        )
+      })
+
+      it('can use the refreshed access token to write', async () => {
+        const res = await request.post(localPath(actor.outbox))
+          .set('Content-Type', AS2)
+          .set('Authorization', `Bearer ${accessToken2}`)
+          .send({
+            '@context': AS2_CONTEXT,
+            type: 'IntransitiveActivity'
+          })
+        const body = res.body
+        assert.strictEqual(
+          res.status,
+          201,
+          `Bad status code ${res.status}: ${body}`
+        )
+      })
+    })
+
+    describe('Add Bootstrap authorization form', () => {
+      let actor
+      let cookie
+      before(async () => {
+        [actor, , cookie] = await registerActor()
+      })
+      it('bootstrap in authorization form', async () => {
+        const state = crypto.randomBytes(16).toString('hex')
+        const authz = actor.endpoints.oauthAuthorizationEndpoint
+        const responseType = 'code'
+        const scope = 'read write'
+        const codeVerifier = crypto.randomBytes(32).toString('hex')
+        const codeChallenge = base64URLEncode(
+          crypto.createHash('sha256').update(codeVerifier).digest()
+        )
+        const qs = querystring.stringify({
+          response_type: responseType,
+          client_id: CLIENT_ID,
+          redirect_uri: REDIRECT_URI,
+          scope,
+          state,
+          code_challenge_method: 'S256',
+          code_challenge: codeChallenge
+        })
+        const res = await request.get(`${localPath(authz)}?${qs}`)
+          .set('Cookie', cookie)
+        const body = res.text
+        assert.match(
+          body,
+          /<link rel="stylesheet" href="\/bootstrap\/css\/bootstrap.min.css">/
+        )
+        assert.match(
+          body,
+          /<script src="\/bootstrap\/js\/bootstrap.min.js"><\/script>/
+        )
+        assert.match(body, /<script src="\/popper\/popper.min.js"><\/script>/)
+      })
+    })
+
+    describe('Validate OAuth client ID', () => {
+      let actor = null
+      let authz = null
+      let cookie = null
+      const responseType = 'code'
+      const scope = 'read write'
+      const state = 'teststate'
+      const codeVerifier = base64URLEncode(crypto.randomBytes(32))
+      const hash = crypto.createHash('sha256').update(codeVerifier).digest()
+      const codeChallenge = base64URLEncode(hash)
+      const nonAS2ClientId = 'https://non-as2-client.example/client'
+      const mismatchUriClientId = 'https://mismatched-client.example/client'
+
+      before(async () => {
+        [actor, , cookie] = await registerActor()
+        authz = actor.endpoints.oauthAuthorizationEndpoint
+        const nonAS2Client =
+          'name: foo\n' +
+          'type: bar\n' +
+          'redirectURI: https://notimportant.example/callback'
+        nock('https://non-as2-client.example')
+          .persist()
+          .get('/client')
+          .reply(200, nonAS2Client, { 'Content-Type': 'application/yaml' })
+        const mismatchUriClient = {
+          ...defaultClient,
+          id: mismatchUriClientId,
+          redirectURI: 'https://mismatch.example/callback'
+        }
+        nock('https://mismatched-client.example')
+          .persist()
+          .get('/client')
+          .reply(200, JSON.stringify(mismatchUriClient), { 'Content-Type': AS2 })
+        nock('https://dne.example')
+          .persist()
+          .get('/client')
+          .reply(404)
+      })
+      it('refuses client ID that is not an HTTPS URL', async () => {
+        const responseType = 'code'
+        const qs = querystring.stringify({
+          response_type: responseType,
+          client_id: 'urn:uuid:C792DF04-9B6D-4545-BC9D-9F35FECA2B58',
+          redirect_uri: REDIRECT_URI,
+          scope,
+          state,
+          code_challenge_method: 'S256',
+          code_challenge: codeChallenge
+        })
+        const res = await request.get(localPath(`${authz}?${qs}`))
+          .set('Cookie', cookie)
+        assert.ok(
+          res.status >= 400 && res.status < 500,
+          `Bad status code ${res.status}`
+        )
+      })
+      it('refuses client ID that does not exist', async () => {
+        const qs = querystring.stringify({
+          response_type: responseType,
+          client_id: 'https://dne.example/client',
+          redirect_uri: REDIRECT_URI,
+          scope,
+          state,
+          code_challenge_method: 'S256',
+          code_challenge: codeChallenge
+        })
+        const res = await request.get(localPath(`${authz}?${qs}`))
+          .set('Cookie', cookie)
+        assert.ok(
+          res.status >= 400 && res.status < 500,
+          `Bad status code ${res.status}`
+        )
+      })
+      it('refuses client ID that does not return an AS2 object', async () => {
+        const qs = querystring.stringify({
+          response_type: responseType,
+          client_id: nonAS2ClientId,
+          redirect_uri: REDIRECT_URI,
+          scope,
+          state,
+          code_challenge_method: 'S256',
+          code_challenge: codeChallenge
+        })
+        const res = await request.get(localPath(`${authz}?${qs}`))
+          .set('Cookie', cookie)
+        assert.ok(
+          res.status >= 400 && res.status < 500,
+          `Bad status code ${res.status}: ${res.text}`
+        )
+      })
+      it('refuses client ID that does not have a matching redirectURI', async () => {
+        const res0 = await fetch(mismatchUriClientId)
+        const json0 = await res0.json()
+        assert.notEqual(json0.redirectURI, REDIRECT_URI)
+        const qs = querystring.stringify({
+          response_type: responseType,
+          client_id: mismatchUriClientId,
+          redirect_uri: REDIRECT_URI,
+          scope,
+          state,
+          code_challenge_method: 'S256',
+          code_challenge: codeChallenge
+        })
+        const res = await request.get(localPath(`${authz}?${qs}`))
+          .set('Cookie', cookie)
+        assert.ok(
+          res.status >= 400 && res.status < 500,
+          `Bad status code ${res.status}: ${res.text}`
+        )
+      })
+    })
+
+    describe('Authorization when unauthenticated', () => {
+      let actor = null
+      const responseType = 'code'
+      const scope = 'read write'
+      const state = 'teststate'
+      const codeVerifier = base64URLEncode(crypto.randomBytes(32))
+      const hash = crypto.createHash('sha256').update(codeVerifier).digest()
+      const codeChallenge = base64URLEncode(hash)
+      let authz = null
+      let username = null
+      let password = null
+
+      const cookiesFrom = (res) => (res.headers['set-cookie'] || [])
+        .map(value => value.split(';')[0])
+        .join('; ')
+
+      before(async () => {
+        [username, , password] = await registerUser()
+        actor = await userToActor(username)
+        authz = actor.endpoints.oauthAuthorizationEndpoint
+      })
+
+      it('redirects to login if unauthenticated', async () => {
+        const qs = querystring.stringify({
+          response_type: responseType,
+          client_id: CLIENT_ID,
+          redirect_uri: REDIRECT_URI,
+          scope,
+          state,
+          code_challenge_method: 'S256',
+          code_challenge: codeChallenge
+        })
+        const res = await request.get(localPath(`${authz}?${qs}`))
+        assert.strictEqual(res.status, 302)
+        const location = res.headers.location
+        assert.strictEqual(location, '/login')
+        const cookie = cookiesFrom(res)
+        assert.ok(cookie)
+
+        const res2 = await request.get(localPath(location))
+          .set('Cookie', cookie)
+        assert.strictEqual(res2.status, 200)
+
+        const res3 = await request.post('/login')
+          .type('form')
+          .set('Cookie', cookie)
+          .send({ username, password })
+        const body3 = res3.text
+        assert.strictEqual(
+          res3.status,
+          302,
+          `Bad status code ${res3.status}: ${body3}`
+        )
+        const location2 = res3.headers.location
+        assert.ok(location2.startsWith('/endpoint/oauth/authorize'))
+        const cookie2 = cookiesFrom(res3)
+        const res5 = await request.get(localPath(location2))
+          .set('Cookie', cookie2)
+        const body5 = res5.text
+        assert.strictEqual(
+          res5.status,
+          200,
+          `Bad status code ${res5.status}: ${body5}`
+        )
+        assert(body5.includes('Authorize'))
+        assert(body5.includes(CLIENT_ID))
+      })
+    })
+
+    describe('OAuth Client ID Metadata Document (CIMD)', async () => {
+      let disco = null
+      let cookie = null
+      const CIMD_ID = 'https://cimd-client.example/client'
+      const CIMD_REDIRECT_URI = 'https://cimd-client.example/oauth/callback'
+      before(async () => {
+        [, , cookie] = await registerActor()
+        const cimdClient = {
+          client_id: CIMD_ID,
+          redirect_uris: [CIMD_REDIRECT_URI],
+          token_endpoint_auth_method: 'none',
+          grant_types: ['authorization_code', 'refresh_token'],
+          response_types: ['code'],
+          client_name: 'Test scripts for onepage.pub',
+          client_uri: 'https://cimd-client.example/',
+          logo_uri: 'https://cimd-client.example/logo.png',
+          software_id: SOFTWARE_ID,
+          software_version: SOFTWARE_VERSION
+        }
+        nock('https://cimd-client.example')
+          .persist()
+          .get('/client')
+          .reply(200, JSON.stringify(cimdClient), { 'Content-Type': 'application/json' })
+      })
+      it('can get CIMD client ID', async () => {
+        const res = await fetch(CIMD_ID)
+        assert.strictEqual(res.status, 200)
+        assert.strictEqual(res.headers.get('Content-Type'), 'application/json')
+        const body = await res.json()
+        assert.strictEqual(typeof body, 'object')
+        assert.notEqual(body, null)
+        assert.strictEqual(body.client_id, CIMD_ID)
+      })
+      it(
+        'has CIMD flag in OAuth discovery document',
+
+        async () => {
+          const res = await request.get('/.well-known/oauth-authorization-server')
+          assert.strictEqual(res.status, 200)
+          const contentType = res.headers['content-type'].split(';')[0].trim()
+          assert.strictEqual(contentType, 'application/json')
+          disco = res.body
+          assert.ok(disco)
+          assert.strictEqual(typeof disco, 'object')
+          assert.notEqual(disco, null)
+          assert.strictEqual(
+            disco.client_id_metadata_document_supported,
+            true
+          )
+        }
+      )
+      it('Can authorize a client with CIMD', async () => {
+        let code = null
+        let csrfToken = null
+        const scope = 'read write'
+        const state = 'teststate'
+        const codeVerifier = base64URLEncode(crypto.randomBytes(32))
+        const hash = crypto.createHash('sha256').update(codeVerifier).digest()
+        const codeChallenge = base64URLEncode(hash)
+
+        const authz = disco.authorization_endpoint
+
+        const responseType = 'code'
+        const qs = querystring.stringify({
+          response_type: responseType,
+          client_id: CIMD_ID,
+          redirect_uri: CIMD_REDIRECT_URI,
+          scope,
+          state,
+          code_challenge_method: 'S256',
+          code_challenge: codeChallenge
+        })
+        const res = await request.get(localPath(`${authz}?${qs}`))
+          .set('Cookie', cookie)
+        const body = res.text
+        assert.strictEqual(res.status, 200)
+        assert(body.includes('<form'))
+        assert(body.includes('submit'))
+        csrfToken = body.match(/name="csrf_token" value="(.+?)"/)[1]
+
+        const res2 = await request.post(localPath(authz))
+          .type('form')
+          .set('Cookie', cookie)
+          .send({
+            csrf_token: csrfToken,
+            client_id: CIMD_ID,
+            redirect_uri: CIMD_REDIRECT_URI,
+            scope,
+            state,
+            code_challenge: codeChallenge
+          })
+        const body2 = res2.text
+        assert.strictEqual(
+          res2.status,
+          302,
+          `Bad status code ${res2.status}: ${body2}`
+        )
+        assert.ok(res2.headers.location)
+        const location = res2.headers.location
+        assert.strictEqual(
+          location.substring(0, CIMD_REDIRECT_URI.length),
+          CIMD_REDIRECT_URI
+        )
+        const locUrl = new URL(location)
+        code = locUrl.searchParams.get('code')
+        assert.ok(code)
+        const state2 = locUrl.searchParams.get('state')
+        assert.strictEqual(state2, state)
+      })
+    })
+  })
+
+  describe('Collection pages with mocked remote items', () => {
+    after(async () => {
+      try {
+        await settle()
+      } finally {
+        nock.cleanAll()
+      }
+    })
+
+    describe('Collection page with an ownerless item', () => {
+      let actor = null
+      let token = null
+      let collection = null
+      const remoteObject = {
+        id: 'https://collection-items.example/ownerless',
+        type: 'Note',
+        to: [],
+        contentMap: {
+          en: 'An ownerless note'
+        },
+        published: '2023-09-20T00:00:00Z'
+      }
+
+      before(async () => {
+        [actor, token] = await registerActor()
+        remoteObject.to = [actor.id]
+        nock('https://collection-items.example')
+          .persist()
+          .get('/ownerless')
+          .reply(200, JSON.stringify({
+            '@context': AS2_CONTEXT,
+            ...remoteObject
+          }), { 'Content-Type': AS2_MEDIA_TYPE })
+        collection = await doActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          to: PUBLIC,
+          type: 'Create',
+          object: {
+            type: 'OrderedCollection',
+            nameMap: {
+              en: 'Collection containing an ownerless item'
+            }
+          }
+        })
+        await doActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          to: PUBLIC,
+          type: 'Add',
+          object: remoteObject.id,
+          target: collection.object.id
+        })
+      })
+
+      it('can get the collection page without failing', async () => {
+        const coll = await getObject(collection.object.id, token)
+        const res = await request.get(localPath(idOf(coll.first)))
+          .set('Authorization', `Bearer ${token}`)
+        assert.strictEqual(res.status, 200, res.text)
+      })
+    })
+
+    describe('Public collection page with a non-public remote actor item', () => {
+      let actor = null
+      let token = null
+      let collection = null
+      const remoteActor = {
+        id: 'https://collection-items.example/private-actor',
+        type: 'Person',
+        name: 'Private Remote Actor'
+      }
+
+      before(async () => {
+        [actor, token] = await registerActor()
+        nock('https://collection-items.example')
+          .persist()
+          .get('/private-actor')
+          .reply(200, JSON.stringify({
+            '@context': AS2_CONTEXT,
+            ...remoteActor
+          }), { 'Content-Type': AS2_MEDIA_TYPE })
+        collection = await doActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          to: PUBLIC,
+          type: 'Create',
+          object: {
+            type: 'OrderedCollection',
+            nameMap: {
+              en: 'Collection containing a non-public remote actor'
+            }
+          }
+        })
+        await doActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          to: PUBLIC,
+          type: 'Add',
+          object: remoteActor.id,
+          target: collection.object.id
+        })
+      })
+
+      it('includes the remote actor for authenticated readers', async () => {
+        const coll = await getObject(collection.object.id, token)
+        const page = await getObject(coll.first.id, token)
+        const members = page.orderedItems || page.items
+        assert(
+          members.some((item) => item.id === remoteActor.id)
+        )
+      })
+
+      it('seekItem finds a remote actor without addressing', async () => {
+        const coll = await getObject(collection.object.id, token)
+        const page = await getObject(idOf(coll.first), token)
+        const members = page.orderedItems || page.items
+        assert.ok(members.some((item) => idOf(item) === remoteActor.id))
+
+        const url = new URL(coll.seekItem)
+        url.searchParams.set('item', remoteActor.id)
+        const res = await request.get(localPath(url))
+          .set('Accept', AS2)
+          .set('Authorization', `Bearer ${token}`)
+          .redirects(0)
+
+        assert.strictEqual(res.status, 308)
+        assert.strictEqual(res.headers.location, page.id)
+      })
+
+      it('seekItem finds a remote actor without a bearer token', async () => {
+        const publicCollection = (await doActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          type: 'Create',
+          to: PUBLIC,
+          object: {
+            type: 'OrderedCollection',
+            to: PUBLIC,
+            orderedItems: [remoteActor.id]
+          }
+        })).object
+        const collectionRes = await request.get(localPath(publicCollection.id))
+          .set('Accept', AS2)
+        assert.strictEqual(collectionRes.status, 200)
+        const coll = collectionRes.body
+        const members = coll.orderedItems || coll.items
+        assert.ok(members.some((item) => idOf(item) === remoteActor.id))
+
+        const url = new URL(coll.seekItem)
+        url.searchParams.set('item', remoteActor.id)
+        const res = await request.get(localPath(url))
+          .set('Accept', AS2)
+          .redirects(0)
+
+        assert.strictEqual(res.status, 308)
+        assert.strictEqual(res.headers.location, coll.id)
+      })
+    })
+
+    describe('Collection page with a remote item returning cached HTML', () => {
+      let actor = null
+      let token = null
+      let collectionPage = null
+      const remoteObject = {
+        id: 'https://collection-items.example/wordpress-actor',
+        type: 'Person',
+        name: 'WordPress Actor',
+        to: PUBLIC
+      }
+
+      before(async () => {
+        [actor, token] = await registerActor()
+        nock('https://collection-items.example')
+          .persist()
+          .get('/wordpress-actor')
+          .reply(200, '<!DOCTYPE html><html><body>Cached HTML</body></html>', {
+            'Content-Type': 'text/html; charset=utf-8'
+          })
+        collectionPage = await doActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          to: PUBLIC,
+          type: 'Create',
+          object: {
+            type: 'OrderedCollectionPage',
+            orderedItems: [remoteObject.id],
+            nameMap: {
+              en: 'Collection page containing an item with cached HTML'
+            }
+          }
+        })
+      })
+
+      it('can get the collection page without failing', async () => {
+        const res = await request.get(localPath(collectionPage.object.id))
+          .set('Authorization', `Bearer ${token}`)
+        assert.strictEqual(res.status, 200, res.text)
+      })
+    })
+  })
+
   describe('ActivityPub peers', () => {
     const PEER_DOMAIN = 'peer.example'
 
@@ -6027,213 +6748,6 @@ describe('onepage.pub', () => {
     })
   })
 
-  describe('OAuth authorization endpoint', () => {
-    let actor = null
-    let cookie = null
-    let code = null
-    let csrfToken = null
-    let accessToken = null
-    let refreshToken = null
-    let accessToken2 = null
-    const scope = 'read write'
-    const state = 'teststate'
-    const codeVerifier = base64URLEncode(crypto.randomBytes(32))
-    const hash = crypto.createHash('sha256').update(codeVerifier).digest()
-    const codeChallenge = base64URLEncode(hash)
-
-    before(async () => {
-      [actor, , cookie] = await registerActor()
-    })
-
-    it('can get authorization form', async () => {
-      const authz = actor.endpoints.oauthAuthorizationEndpoint
-      const responseType = 'code'
-      const qs = querystring.stringify({
-        response_type: responseType,
-        client_id: CLIENT_ID,
-        redirect_uri: REDIRECT_URI,
-        scope,
-        state,
-        code_challenge_method: 'S256',
-        code_challenge: codeChallenge
-      })
-      const res = await fetch(`${authz}?${qs}`, {
-        headers: { Cookie: cookie }
-      })
-      const body = await res.text()
-      assert.strictEqual(res.status, 200)
-      assert(body.includes('<form'))
-      assert(body.includes('submit'))
-      csrfToken = body.match(/name="csrf_token" value="(.+?)"/)[1]
-    })
-
-    it('can get authorization code', async () => {
-      const authz = actor.endpoints.oauthAuthorizationEndpoint
-      const res2 = await fetch(authz, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Cookie: cookie
-        },
-        body: querystring.stringify({
-          csrf_token: csrfToken,
-          client_id: CLIENT_ID,
-          redirect_uri: REDIRECT_URI,
-          scope,
-          state,
-          code_challenge: codeChallenge
-        }),
-        redirect: 'manual'
-      })
-      const body2 = await res2.text()
-      assert.strictEqual(
-        res2.status,
-        302,
-        `Bad status code ${res2.status}: ${body2}`
-      )
-      assert.ok(res2.headers.get('Location'))
-      const location = res2.headers.get('Location')
-      assert.strictEqual(
-        location.substring(0, REDIRECT_URI.length),
-        REDIRECT_URI
-      )
-      const locUrl = new URL(location)
-      code = locUrl.searchParams.get('code')
-      assert.ok(code)
-      const state2 = locUrl.searchParams.get('state')
-      assert.strictEqual(state2, state)
-    })
-
-    it('can get access code', async () => {
-      const tokUrl = actor.endpoints.oauthTokenEndpoint
-      const res3 = await fetch(tokUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded'
-        },
-        body: querystring.stringify({
-          grant_type: 'authorization_code',
-          code,
-          redirect_uri: REDIRECT_URI,
-          code_verifier: codeVerifier,
-          client_id: CLIENT_ID
-        })
-      })
-      const body3 = await res3.json()
-      assert.strictEqual(
-        res3.status,
-        200,
-        `Bad status code ${res3.status}: ${body3}`
-      )
-      assert.strictEqual(
-        res3.headers.get('Content-Type'),
-        'application/json; charset=utf-8'
-      )
-      accessToken = body3.access_token
-      assert.ok(accessToken)
-      assert.strictEqual(body3.token_type, 'Bearer')
-      assert.ok(body3.scope)
-      assert.ok(body3.expires_in)
-      refreshToken = body3.refresh_token
-      assert.ok(refreshToken)
-    })
-
-    it('can use the access token to read', async () => {
-      const res = await fetch(actor.inbox, {
-        headers: {
-          Authorization: `Bearer ${accessToken}`
-        }
-      })
-      const body = await res.json()
-      assert.strictEqual(
-        res.status,
-        200,
-        `Bad status code ${res.status}: ${body}`
-      )
-    })
-
-    it('can use the access token to write', async () => {
-      const res = await fetch(actor.outbox, {
-        method: 'POST',
-        headers: {
-          'Content-Type':
-            'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
-          Authorization: `Bearer ${accessToken}`
-        },
-        body: JSON.stringify({
-          '@context': AS2_CONTEXT,
-          type: 'IntransitiveActivity'
-        })
-      })
-      const body = await res.json()
-      assert.strictEqual(
-        res.status,
-        201,
-        `Bad status code ${res.status}: ${body}`
-      )
-    })
-
-    it('can get access code with refresh token', async () => {
-      const tokUrl = actor.endpoints.oauthTokenEndpoint
-      const res = await fetch(tokUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded'
-        },
-        body: querystring.stringify({
-          grant_type: 'refresh_token',
-          refresh_token: refreshToken,
-          scope
-        })
-      })
-      const body = await res.json()
-      assert.strictEqual(
-        res.headers.get('Content-Type'),
-        'application/json; charset=utf-8'
-      )
-      accessToken2 = body.access_token
-      assert.ok(accessToken2)
-      assert.strictEqual(body.token_type, 'Bearer')
-      assert.ok(body.scope)
-      assert.ok(body.expires_in)
-    })
-
-    it('can use the refreshed access token to read', async () => {
-      const res = await fetch(actor.inbox, {
-        headers: {
-          Authorization: `Bearer ${accessToken2}`
-        }
-      })
-      const body = await res.json()
-      assert.strictEqual(
-        res.status,
-        200,
-        `Bad status code ${res.status}: ${body}`
-      )
-    })
-
-    it('can use the refreshed access token to write', async () => {
-      const res = await fetch(actor.outbox, {
-        method: 'POST',
-        headers: {
-          'Content-Type':
-            'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
-          Authorization: `Bearer ${accessToken2}`
-        },
-        body: JSON.stringify({
-          '@context': AS2_CONTEXT,
-          type: 'IntransitiveActivity'
-        })
-      })
-      const body = await res.json()
-      assert.strictEqual(
-        res.status,
-        201,
-        `Bad status code ${res.status}: ${body}`
-      )
-    })
-  })
-
   describe('OAuth 2.0 read-only scope', () => {
     let actor = null
     let cookie = null
@@ -6450,242 +6964,6 @@ describe('onepage.pub', () => {
     })
   })
 
-  describe('Add Bootstrap authorization form', () => {
-    let actor
-    let cookie
-    before(async () => {
-      [actor, , cookie] = await registerActor()
-    })
-    it('bootstrap in authorization form', async () => {
-      const state = crypto.randomBytes(16).toString('hex')
-      const authz = actor.endpoints.oauthAuthorizationEndpoint
-      const responseType = 'code'
-      const scope = 'read write'
-      const codeVerifier = crypto.randomBytes(32).toString('hex')
-      const codeChallenge = base64URLEncode(
-        crypto.createHash('sha256').update(codeVerifier).digest()
-      )
-      const qs = querystring.stringify({
-        response_type: responseType,
-        client_id: CLIENT_ID,
-        redirect_uri: REDIRECT_URI,
-        scope,
-        state,
-        code_challenge_method: 'S256',
-        code_challenge: codeChallenge
-      })
-      const res = await fetch(`${authz}?${qs}`, {
-        headers: { Cookie: cookie }
-      })
-      const body = await res.text()
-      assert.match(
-        body,
-        /<link rel="stylesheet" href="\/bootstrap\/css\/bootstrap.min.css">/
-      )
-      assert.match(
-        body,
-        /<script src="\/bootstrap\/js\/bootstrap.min.js"><\/script>/
-      )
-      assert.match(body, /<script src="\/popper\/popper.min.js"><\/script>/)
-    })
-  })
-
-  describe('Validate OAuth client ID', () => {
-    let actor = null
-    let authz = null
-    let cookie = null
-    const responseType = 'code'
-    const scope = 'read write'
-    const state = 'teststate'
-    const codeVerifier = base64URLEncode(crypto.randomBytes(32))
-    const hash = crypto.createHash('sha256').update(codeVerifier).digest()
-    const codeChallenge = base64URLEncode(hash)
-    const nonAS2ClientId = 'https://non-as2-client.example/client'
-    const mismatchUriClientId = 'https://mismatched-client.example/client'
-
-    before(async () => {
-      [actor, , cookie] = await registerActor()
-      authz = actor.endpoints.oauthAuthorizationEndpoint
-      const nonAS2Client =
-        'name: foo\n' +
-        'type: bar\n' +
-        'redirectURI: https://notimportant.example/callback'
-      nock('https://non-as2-client.example')
-        .persist()
-        .get('/client')
-        .reply(200, nonAS2Client, { 'Content-Type': 'application/yaml' })
-      const mismatchUriClient = {
-        ...defaultClient,
-        id: mismatchUriClientId,
-        redirectURI: 'https://mismatch.example/callback'
-      }
-      nock('https://mismatched-client.example')
-        .persist()
-        .get('/client')
-        .reply(200, JSON.stringify(mismatchUriClient), { 'Content-Type': AS2 })
-      nock('https://dne.example')
-        .persist()
-        .get('/client')
-        .reply(404)
-    })
-    it('refuses client ID that is not an HTTPS URL', async () => {
-      const responseType = 'code'
-      const qs = querystring.stringify({
-        response_type: responseType,
-        client_id: 'urn:uuid:C792DF04-9B6D-4545-BC9D-9F35FECA2B58',
-        redirect_uri: REDIRECT_URI,
-        scope,
-        state,
-        code_challenge_method: 'S256',
-        code_challenge: codeChallenge
-      })
-      const res = await fetch(`${authz}?${qs}`, {
-        headers: { Cookie: cookie }
-      })
-      assert.ok(
-        res.status >= 400 && res.status < 500,
-        `Bad status code ${res.status}`
-      )
-    })
-    it('refuses client ID that does not exist', async () => {
-      const qs = querystring.stringify({
-        response_type: responseType,
-        client_id: 'https://dne.example/client',
-        redirect_uri: REDIRECT_URI,
-        scope,
-        state,
-        code_challenge_method: 'S256',
-        code_challenge: codeChallenge
-      })
-      const res = await fetch(`${authz}?${qs}`, {
-        headers: { Cookie: cookie }
-      })
-      assert.ok(
-        res.status >= 400 && res.status < 500,
-        `Bad status code ${res.status}`
-      )
-    })
-    it('refuses client ID that does not return an AS2 object', async () => {
-      const qs = querystring.stringify({
-        response_type: responseType,
-        client_id: nonAS2ClientId,
-        redirect_uri: REDIRECT_URI,
-        scope,
-        state,
-        code_challenge_method: 'S256',
-        code_challenge: codeChallenge
-      })
-      const res = await fetch(`${authz}?${qs}`, {
-        headers: { Cookie: cookie }
-      })
-      assert.ok(
-        res.status >= 400 && res.status < 500,
-        `Bad status code ${res.status}: ${await res.text()}`
-      )
-    })
-    it('refuses client ID that does not have a matching redirectURI', async () => {
-      const res0 = await fetch(mismatchUriClientId)
-      const json0 = await res0.json()
-      assert.notEqual(json0.redirectURI, REDIRECT_URI)
-      const qs = querystring.stringify({
-        response_type: responseType,
-        client_id: mismatchUriClientId,
-        redirect_uri: REDIRECT_URI,
-        scope,
-        state,
-        code_challenge_method: 'S256',
-        code_challenge: codeChallenge
-      })
-      const res = await fetch(`${authz}?${qs}`, {
-        headers: { Cookie: cookie }
-      })
-      assert.ok(
-        res.status >= 400 && res.status < 500,
-        `Bad status code ${res.status}: ${await res.text()}`
-      )
-    })
-  })
-
-  describe('Authorization when unauthenticated', () => {
-    let actor = null
-    const responseType = 'code'
-    const scope = 'read write'
-    const state = 'teststate'
-    const codeVerifier = base64URLEncode(crypto.randomBytes(32))
-    const hash = crypto.createHash('sha256').update(codeVerifier).digest()
-    const codeChallenge = base64URLEncode(hash)
-    let authz = null
-    let username = null
-    let password = null
-
-    before(async () => {
-      [username, , password] = await registerUser()
-      actor = await userToActor(username)
-      authz = actor.endpoints.oauthAuthorizationEndpoint
-    })
-
-    it('redirects to login if unauthenticated', async () => {
-      const qs = querystring.stringify({
-        response_type: responseType,
-        client_id: CLIENT_ID,
-        redirect_uri: REDIRECT_URI,
-        scope,
-        state,
-        code_challenge_method: 'S256',
-        code_challenge: codeChallenge
-      })
-      const res = await fetch(`${authz}?${qs}`, { redirect: 'manual' })
-      assert.strictEqual(res.status, 302)
-      const location = res.headers.get('Location')
-      assert.strictEqual(location, '/login')
-      const cookie = res.headers.get('Set-Cookie')
-      assert.ok(cookie)
-
-      const res2 = await fetch(
-        new URL(location, `https://localhost:${MAIN_PORT}/`),
-        { headers: { Cookie: cookie } }
-      )
-      assert.strictEqual(res2.status, 200)
-
-      const res3 = await fetch(`https://localhost:${MAIN_PORT}/login`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Cookie: cookie
-        },
-        body: querystring.stringify({
-          username,
-          password
-        }),
-        redirect: 'manual'
-      })
-      const body3 = await res3.text()
-      assert.strictEqual(
-        res3.status,
-        302,
-        `Bad status code ${res3.status}: ${body3}`
-      )
-      const location2 = res3.headers.get('Location')
-      assert.ok(location2.startsWith('/endpoint/oauth/authorize'))
-      const cookie2 = res3.headers.get('Set-Cookie')
-      const res5 = await fetch(
-        new URL(location2, `https://localhost:${MAIN_PORT}/`),
-        {
-          headers: { Cookie: cookie2 },
-          redirect: 'manual'
-        }
-      )
-      const body5 = await res5.text()
-      assert.strictEqual(
-        res5.status,
-        200,
-        `Bad status code ${res5.status}: ${body5}`
-      )
-      assert(body5.includes('Authorize'))
-      assert(body5.includes(CLIENT_ID))
-    })
-  })
-
   describe('Link types', () => {
     let actor1 = null
     let token1 = null
@@ -6898,380 +7176,6 @@ describe('onepage.pub', () => {
         assert.equal(object.tag[1].name, actor3.preferredUsername)
         assert.equal(object.tag[1].href, actor3.id)
       })
-  })
-
-  describe('OAuth Client ID Metadata Document (CIMD)', async () => {
-    let disco = null
-    let cookie = null
-    const CIMD_ID = 'https://cimd-client.example/client'
-    const CIMD_REDIRECT_URI = 'https://cimd-client.example/oauth/callback'
-    before(async () => {
-      [, , cookie] = await registerActor()
-      const cimdClient = {
-        client_id: CIMD_ID,
-        redirect_uris: [CIMD_REDIRECT_URI],
-        token_endpoint_auth_method: 'none',
-        grant_types: ['authorization_code', 'refresh_token'],
-        response_types: ['code'],
-        client_name: 'Test scripts for onepage.pub',
-        client_uri: 'https://cimd-client.example/',
-        logo_uri: 'https://cimd-client.example/logo.png',
-        software_id: SOFTWARE_ID,
-        software_version: SOFTWARE_VERSION
-      }
-      nock('https://cimd-client.example')
-        .persist()
-        .get('/client')
-        .reply(200, JSON.stringify(cimdClient), { 'Content-Type': 'application/json' })
-    })
-    it('can get CIMD client ID', async () => {
-      const res = await fetch(CIMD_ID)
-      assert.strictEqual(res.status, 200)
-      assert.strictEqual(res.headers.get('Content-Type'), 'application/json')
-      const body = await res.json()
-      assert.strictEqual(typeof body, 'object')
-      assert.notEqual(body, null)
-      assert.strictEqual(body.client_id, CIMD_ID)
-    })
-    it(
-      'has CIMD flag in OAuth discovery document',
-
-      async () => {
-        const url = `https://localhost:${MAIN_PORT}/.well-known/oauth-authorization-server`
-        const res = await fetch(url)
-        assert.strictEqual(res.status, 200)
-        const contentType = res.headers.get('Content-Type').split(';')[0].trim()
-        assert.strictEqual(contentType, 'application/json')
-        disco = await res.json()
-        assert.ok(disco)
-        assert.strictEqual(typeof disco, 'object')
-        assert.notEqual(disco, null)
-        assert.strictEqual(
-          disco.client_id_metadata_document_supported,
-          true
-        )
-      }
-    )
-    it('Can authorize a client with CIMD', async () => {
-      let code = null
-      let csrfToken = null
-      const scope = 'read write'
-      const state = 'teststate'
-      const codeVerifier = base64URLEncode(crypto.randomBytes(32))
-      const hash = crypto.createHash('sha256').update(codeVerifier).digest()
-      const codeChallenge = base64URLEncode(hash)
-
-      const authz = disco.authorization_endpoint
-
-      const responseType = 'code'
-      const qs = querystring.stringify({
-        response_type: responseType,
-        client_id: CIMD_ID,
-        redirect_uri: CIMD_REDIRECT_URI,
-        scope,
-        state,
-        code_challenge_method: 'S256',
-        code_challenge: codeChallenge
-      })
-      const res = await fetch(`${authz}?${qs}`, {
-        headers: { Cookie: cookie }
-      })
-      const body = await res.text()
-      assert.strictEqual(res.status, 200)
-      assert(body.includes('<form'))
-      assert(body.includes('submit'))
-      csrfToken = body.match(/name="csrf_token" value="(.+?)"/)[1]
-
-      const res2 = await fetch(authz, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Cookie: cookie
-        },
-        body: querystring.stringify({
-          csrf_token: csrfToken,
-          client_id: CIMD_ID,
-          redirect_uri: CIMD_REDIRECT_URI,
-          scope,
-          state,
-          code_challenge: codeChallenge
-        }),
-        redirect: 'manual'
-      })
-      const body2 = await res2.text()
-      assert.strictEqual(
-        res2.status,
-        302,
-        `Bad status code ${res2.status}: ${body2}`
-      )
-      assert.ok(res2.headers.get('Location'))
-      const location = res2.headers.get('Location')
-      assert.strictEqual(
-        location.substring(0, CIMD_REDIRECT_URI.length),
-        CIMD_REDIRECT_URI
-      )
-      const locUrl = new URL(location)
-      code = locUrl.searchParams.get('code')
-      assert.ok(code)
-      const state2 = locUrl.searchParams.get('state')
-      assert.strictEqual(state2, state)
-    })
-  })
-
-  describe('Collection page with an ownerless item', () => {
-    let actor = null
-    let token = null
-    let peer = null
-    let collection = null
-    const remoteObject = {
-      id: `https://localhost:${FIFTH_PORT}/ownerless`,
-      type: 'Note',
-      to: [],
-      contentMap: {
-        en: 'An ownerless note'
-      },
-      published: '2023-09-20T00:00:00Z'
-    }
-
-    before(async () => {
-      [actor, token] = await registerActor()
-      remoteObject.to = [actor.id]
-      peer = https.createServer(
-        {
-          key: fs.readFileSync('localhost.key'),
-          cert: fs.readFileSync('localhost.crt')
-        },
-        (req, res) => {
-          if (req.url === '/ownerless') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(JSON.stringify({
-              '@context': AS2_CONTEXT,
-              ...remoteObject
-            }))
-          } else {
-            res.writeHead(404)
-            res.end('Not found')
-          }
-        }
-      )
-      await new Promise((resolve, reject) => {
-        peer.on('error', reject)
-        peer.listen(FIFTH_PORT, resolve)
-      })
-      collection = await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        to: PUBLIC,
-        type: 'Create',
-        object: {
-          type: 'OrderedCollection',
-          nameMap: {
-            en: 'Collection containing an ownerless item'
-          }
-        }
-      })
-      await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        to: PUBLIC,
-        type: 'Add',
-        object: remoteObject.id,
-        target: collection.object.id
-      })
-    })
-
-    after(async () => {
-      await new Promise((resolve) => peer.close(resolve))
-    })
-
-    it('can get the collection page without failing', async () => {
-      const coll = await getObject(collection.object.id, token)
-      const res = await fetch(coll.first.id, {
-        headers: {
-          Authorization: `Bearer ${token}`
-        }
-      })
-      const body = await res.text()
-      assert.strictEqual(res.status, 200, body)
-    })
-  })
-
-  describe('Public collection page with a non-public remote actor item', () => {
-    let actor = null
-    let token = null
-    let peer = null
-    let collection = null
-    const remoteActor = {
-      id: `https://localhost:${FIFTH_PORT}/private-actor`,
-      type: 'Person',
-      name: 'Private Remote Actor'
-    }
-
-    before(async () => {
-      [actor, token] = await registerActor()
-      peer = https.createServer(
-        {
-          key: fs.readFileSync('localhost.key'),
-          cert: fs.readFileSync('localhost.crt')
-        },
-        (req, res) => {
-          if (req.url === '/private-actor') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(JSON.stringify({
-              '@context': AS2_CONTEXT,
-              ...remoteActor
-            }))
-          } else {
-            res.writeHead(404)
-            res.end('Not found')
-          }
-        }
-      )
-      await new Promise((resolve, reject) => {
-        peer.on('error', reject)
-        peer.listen(FIFTH_PORT, resolve)
-      })
-      collection = await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        to: PUBLIC,
-        type: 'Create',
-        object: {
-          type: 'OrderedCollection',
-          nameMap: {
-            en: 'Collection containing a non-public remote actor'
-          }
-        }
-      })
-      await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        to: PUBLIC,
-        type: 'Add',
-        object: remoteActor.id,
-        target: collection.object.id
-      })
-    })
-
-    after(async () => {
-      await new Promise((resolve) => peer.close(resolve))
-    })
-
-    it('includes the remote actor for authenticated readers', async () => {
-      const coll = await getObject(collection.object.id, token)
-      const page = await getObject(coll.first.id, token)
-      const members = page.orderedItems || page.items
-      assert(
-        members.some((item) => item.id === remoteActor.id)
-      )
-    })
-
-    it('seekItem finds a remote actor without addressing', async () => {
-      const coll = await getObject(collection.object.id, token)
-      const page = await getObject(idOf(coll.first), token)
-      const members = page.orderedItems || page.items
-      assert.ok(members.some((item) => idOf(item) === remoteActor.id))
-
-      const url = new URL(coll.seekItem)
-      url.searchParams.set('item', remoteActor.id)
-      const res = await fetch(url, {
-        headers: { Accept: AS2, Authorization: `Bearer ${token}` },
-        redirect: 'manual'
-      })
-
-      assert.strictEqual(res.status, 308)
-      assert.strictEqual(res.headers.get('Location'), page.id)
-    })
-
-    it('seekItem finds a remote actor without a bearer token', async () => {
-      const publicCollection = (await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        type: 'Create',
-        to: PUBLIC,
-        object: {
-          type: 'OrderedCollection',
-          to: PUBLIC,
-          orderedItems: [remoteActor.id]
-        }
-      })).object
-      const headers = { Accept: AS2 }
-      const collectionRes = await fetch(publicCollection.id, { headers })
-      assert.strictEqual(collectionRes.status, 200)
-      const coll = await collectionRes.json()
-      const members = coll.orderedItems || coll.items
-      assert.ok(members.some((item) => idOf(item) === remoteActor.id))
-
-      const url = new URL(coll.seekItem)
-      url.searchParams.set('item', remoteActor.id)
-      const res = await fetch(url, { headers, redirect: 'manual' })
-
-      assert.strictEqual(res.status, 308)
-      assert.strictEqual(res.headers.get('Location'), coll.id)
-    })
-  })
-
-  describe('Collection page with a remote item returning cached HTML', () => {
-    let actor = null
-    let token = null
-    let peer = null
-    let collectionPage = null
-    const remoteObject = {
-      id: `https://localhost:${FIFTH_PORT}/wordpress-actor`,
-      type: 'Person',
-      name: 'WordPress Actor',
-      to: PUBLIC
-    }
-
-    before(async () => {
-      [actor, token] = await registerActor()
-      peer = https.createServer(
-        {
-          key: fs.readFileSync('localhost.key'),
-          cert: fs.readFileSync('localhost.crt')
-        },
-        (req, res) => {
-          if (req.url === '/wordpress-actor') {
-            res.writeHead(200, {
-              'Content-Type': 'text/html; charset=utf-8'
-            })
-            res.end('<!DOCTYPE html><html><body>Cached HTML</body></html>')
-          } else {
-            res.writeHead(404)
-            res.end('Not found')
-          }
-        }
-      )
-      await new Promise((resolve, reject) => {
-        peer.on('error', reject)
-        peer.listen(FIFTH_PORT, resolve)
-      })
-      collectionPage = await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        to: PUBLIC,
-        type: 'Create',
-        object: {
-          type: 'OrderedCollectionPage',
-          orderedItems: [remoteObject.id],
-          nameMap: {
-            en: 'Collection page containing an item with cached HTML'
-          }
-        }
-      })
-    })
-
-    after(async () => {
-      await new Promise((resolve) => peer.close(resolve))
-    })
-
-    it('can get the collection page without failing', async () => {
-      const res = await fetch(collectionPage.object.id, {
-        headers: {
-          Authorization: `Bearer ${token}`
-        }
-      })
-      const body = await res.text()
-      assert.strictEqual(res.status, 200, body)
-    })
   })
 })
 
