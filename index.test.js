@@ -8,6 +8,24 @@ import https from 'node:https'
 import fs from 'node:fs'
 import { promisify } from 'node:util'
 import supertest from 'supertest'
+import nock from 'nock'
+import {
+  nockSetup,
+  nockFormat,
+  makeActor,
+  makeObject,
+  nockSignature,
+  nockSignatureFragment,
+  nockKeyRotate,
+  setActorStatus,
+  clearActorStatus,
+  getBody,
+  getRequestHeaders,
+  postInbox,
+  resetBodies,
+  resetRequestHeaders,
+  resetInbox
+} from '@evanp/activitypub-nock'
 import { makeApp } from './index.js'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
@@ -32,8 +50,6 @@ const PUBLIC = 'https://www.w3.org/ns/activitystreams#Public'
 
 const SOFTWARE_ID = 'F3457B50-719D-45FE-8B8E-C64FE7E6B4E8'
 const SOFTWARE_VERSION = '1.2.3'
-
-const generateKeyPair = promisify(crypto.generateKeyPair)
 
 const delay = (t) => new Promise((resolve) => setTimeout(resolve, t))
 
@@ -337,31 +353,6 @@ const settle = async (port = MAIN_PORT) => {
       await delay(1)
     }
   } while (count > 0)
-}
-
-async function signRequest (keyId, privateKey, method, url, date, digest = null) {
-  url = typeof url === 'string' ? new URL(url) : url
-  const target =
-    url.search && url.search.length
-      ? `${url.pathname}?${url.search}`
-      : `${url.pathname}`
-  let headers = '(request-target) host date'
-  let data = `(request-target): ${method.toLowerCase()} ${target}\n`
-  data += `host: ${url.host}\n`
-  data += `date: ${date}`
-  if (digest) {
-    data += `\ndigest: ${digest}`
-    headers = `${headers} digest`
-  }
-  const signer = crypto.createSign('sha256')
-  signer.update(data)
-  const signature = signer.sign(privateKey).toString('base64')
-  signer.end()
-  const header = `keyId="${keyId}",headers="${headers}",signature="${signature.replace(
-    /"/g,
-    '\\"'
-  )}",algorithm="rsa-sha256"`
-  return header
 }
 
 function parseTiming (header) {
@@ -4299,6 +4290,772 @@ describe('Local API', () => {
       assert.match(body2, /<script src="\/popper\/popper.min.js"><\/script>/)
     })
   })
+  describe('ActivityPub peers', () => {
+    const PEER_DOMAIN = 'peer.example'
+
+    before(() => {
+      resetBodies()
+      resetRequestHeaders()
+      resetInbox()
+      nockSetup(PEER_DOMAIN)
+    })
+
+    after(async () => {
+      try {
+        await settle()
+      } finally {
+        nock.cleanAll()
+      }
+    })
+
+    const makePeerActor = async (username, domain = PEER_DOMAIN) => {
+      const actor = await makeActor(username, domain)
+      return JSON.parse(await actor.write({ additional_context: 'https://w3id.org/security/v1' }))
+    }
+
+    const makePeerObject = async (username, type, num, extra = {}) => {
+      const object = await makeObject(username, type, num, PEER_DOMAIN, extra)
+      return JSON.parse(await object.write({ useOriginalContext: true }))
+    }
+
+    const deliverPeer = async (username, inbox, activity, { fragment = false, domain = PEER_DOMAIN, client = request } = {}) => {
+      const body = JSON.stringify({
+        '@context': AS2_CONTEXT,
+        actor: nockFormat({ username, domain }),
+        ...activity
+      })
+      const date = new Date().toUTCString()
+      const digest = `sha-256=${crypto.createHash('sha256').update(body).digest('base64')}`
+      const sign = fragment ? nockSignatureFragment : nockSignature
+      const signature = await sign({ method: 'POST', url: inbox, date, digest, username, domain })
+      return client.post(localPath(inbox))
+        .set('Host', LOCAL_HOST)
+        .set('Content-Type', AS2_MEDIA_TYPE)
+        .set('Signature', signature)
+        .set('Date', date)
+        .set('Digest', digest)
+        .send(body)
+    }
+
+    const requestPeerRead = async (username, id, { fragment = false, domain = PEER_DOMAIN, client = request } = {}) => {
+      const date = new Date().toUTCString()
+      const sign = fragment ? nockSignatureFragment : nockSignature
+      const signature = await sign({ method: 'GET', url: id, date, username, domain })
+      return client.get(localPath(id))
+        .set('Host', LOCAL_HOST)
+        .set('Accept', AS2)
+        .set('Signature', signature)
+        .set('Date', date)
+    }
+
+    describe('Remote delivery', () => {
+      const username = 'deliverypeer'
+      let actor1
+      let token1
+      let actor2
+
+      before(async () => {
+        [actor1, token1] = await registerActor()
+        actor2 = await makePeerActor(username)
+      })
+
+      it('sends to remote addressees', async () => {
+        const obj = await doActivity(actor1, token1, {
+          '@context': AS2_CONTEXT,
+          type: 'IntransitiveActivity',
+          to: actor2.id
+        })
+        await settle()
+        assert.strictEqual(postInbox[username], 1)
+        const body = getBody(actor2.inbox)
+        assert.ok(body)
+        const delivered = JSON.parse(body)
+        assert.strictEqual(delivered.id, obj.id)
+        assert.strictEqual(delivered.type, obj.type)
+        assert.strictEqual(idOf(delivered.actor), actor1.id)
+        assert.ok([].concat(delivered.to).some(item => idOf(item) === actor2.id))
+
+        const headers = getRequestHeaders(actor2.inbox)
+        assert.ok(headers.signature)
+        assert.strictEqual(headers.digest, `sha-256=${crypto.createHash('sha256').update(body).digest('base64')}`)
+        const params = Object.fromEntries([...headers.signature.matchAll(/(\w+)="([^"]+)"/g)].map(match => [match[1], match[2]]))
+        assert.strictEqual(params.keyId, idOf(actor1.publicKey))
+        assert.strictEqual(params.headers, '(request-target) host date digest')
+        const inbox = new URL(actor2.inbox)
+        const signable = `(request-target): post ${inbox.pathname}\nhost: ${inbox.host}\ndate: ${headers.date}\ndigest: ${headers.digest}`
+        const key = await getObject(params.keyId)
+        assert.ok(crypto.verify('sha256', Buffer.from(signable), key.publicKeyPem, Buffer.from(params.signature, 'base64')))
+      })
+
+      it('receives from remote senders', async () => {
+        const obj = {
+          id: nockFormat({ username, type: 'Activity', num: 1, domain: PEER_DOMAIN }),
+          type: 'IntransitiveActivity',
+          to: actor1.id
+        }
+        const res = await deliverPeer(username, actor1.inbox, obj)
+        assert.strictEqual(res.status, 202, res.text)
+        const inbox = await getObject(actor1.inbox, token1)
+        const inboxPage = await getObject(inbox.first.id, token1)
+        assert(inboxPage.orderedItems.some(act => act.id === obj.id))
+      })
+    })
+
+    describe('HTTP Signature with fragment in ID', () => {
+      const username = 'signaturepeer'
+      let actor
+      let clientActivity
+
+      before(async () => {
+        [actor] = await registerActor()
+        const clientActor = await makePeerActor(username)
+        clientActivity = {
+          id: nockFormat({ username, type: 'Create', num: 1, domain: PEER_DOMAIN }),
+          actor: {
+            id: clientActor.id,
+            type: clientActor.type,
+            preferredUsername: clientActor.preferredUsername
+          },
+          type: 'Create',
+          to: [actor.id],
+          object: {
+            id: nockFormat({ username, type: 'Note', num: 1, domain: PEER_DOMAIN }),
+            type: 'Note',
+            contentMap: {
+              en: 'Hello, World!'
+            },
+            published: '2023-09-20T00:00:00Z'
+          }
+        }
+      })
+
+      it('Can send a signed request', async () => {
+        const res = await deliverPeer(username, actor.inbox, clientActivity, { fragment: true })
+        assert.ok(
+          res.status >= 200 && res.status < 300,
+          `Bad status ${res.status} for delivery to ${actor.inbox}: ${res.text}`
+        )
+      })
+    })
+
+    describe('HTTP Signature with key rotation', () => {
+      const username = 'rotationpeer'
+      let actor
+      let clientActivity1
+      let clientActivity2
+
+      before(async () => {
+        [actor] = await registerActor()
+        const clientActor = await makePeerActor(username)
+        const activity = (num) => ({
+          id: nockFormat({ username, type: 'Create', num, domain: PEER_DOMAIN }),
+          actor: {
+            id: clientActor.id,
+            type: clientActor.type,
+            preferredUsername: clientActor.preferredUsername
+          },
+          type: 'Create',
+          to: [actor.id],
+          object: {
+            id: nockFormat({ username, type: 'Note', num, domain: PEER_DOMAIN }),
+            type: 'Note',
+            contentMap: {
+              en: 'Hello, World!'
+            },
+            published: num === 1 ? '2023-09-20T00:00:00Z' : '2023-09-20T00:00:01Z'
+          }
+        })
+        clientActivity1 = activity(1)
+        clientActivity2 = activity(2)
+      })
+
+      it('Can send a signed request', async () => {
+        const res = await deliverPeer(username, actor.inbox, clientActivity1, { fragment: true })
+        assert.ok(
+          res.status >= 200 && res.status < 300,
+          `Bad status ${res.status} for delivery to ${actor.inbox}: ${res.text}`
+        )
+      })
+
+      it('Can send a signed request with a rotated key', async () => {
+        await nockKeyRotate(username, PEER_DOMAIN)
+        const res = await deliverPeer(username, actor.inbox, clientActivity2, { fragment: true })
+        assert.ok(
+          res.status >= 200 && res.status < 300,
+          `Bad status ${res.status} for delivery to ${actor.inbox}: ${res.text}`
+        )
+      })
+    })
+
+    describe('Remote Create with unfetchable inReplyTo', () => {
+      const username = 'createreplier'
+      let actor
+      let token
+      let remoteActivity
+
+      before(async () => {
+        [actor, token] = await registerActor()
+        const remoteActor = await makePeerActor(username)
+        setActorStatus('missingparent', 404, PEER_DOMAIN)
+        remoteActivity = {
+          id: nockFormat({ username, type: 'Create', num: 1, domain: PEER_DOMAIN }),
+          type: 'Create',
+          actor: remoteActor.id,
+          to: [actor.id],
+          object: {
+            id: nockFormat({ username, type: 'Note', num: 1, domain: PEER_DOMAIN }),
+            type: 'Note',
+            attributedTo: remoteActor.id,
+            contentMap: {
+              en: 'A reply to a note that cannot be fetched'
+            },
+            inReplyTo: nockFormat({ username: 'missingparent', type: 'Note', num: 1, domain: PEER_DOMAIN }),
+            published: '2023-09-20T00:00:00Z'
+          }
+        }
+      })
+
+      after(() => {
+        clearActorStatus('missingparent', PEER_DOMAIN)
+      })
+
+      it('can deliver a reply to an unfetchable note', async () => {
+        const inbox = actor.inbox
+        const res = await deliverPeer(username, inbox, remoteActivity, { fragment: true })
+        assert.ok(
+          res.status >= 200 && res.status < 300,
+          `Bad status ${res.status} for delivery to ${inbox}: ${res.text}`
+        )
+      })
+
+      it("appears in the addressee's inbox", async () => {
+        assert(await isInStream(actor.inbox, remoteActivity, token))
+      })
+    })
+
+    describe('Remote Update of a reply signs the inReplyTo fetch as the recipient', () => {
+      const username = 'updatereplier'
+      let actor
+      let parentNote
+      let remoteActivity
+
+      before(async () => {
+        [actor] = await registerActor()
+        const remoteActor = await makePeerActor(username)
+        parentNote = {
+          id: nockFormat({ username, type: 'Note', num: 1, domain: PEER_DOMAIN })
+        }
+        remoteActivity = {
+          id: nockFormat({ username, type: 'Update', num: 1, domain: PEER_DOMAIN }),
+          type: 'Update',
+          actor: remoteActor.id,
+          to: [actor.id],
+          object: {
+            id: nockFormat({ username, type: 'Note', num: 2, domain: PEER_DOMAIN }),
+            type: 'Note',
+            attributedTo: remoteActor.id,
+            contentMap: {
+              en: 'An updated reply'
+            },
+            inReplyTo: parentNote.id,
+            published: '2023-09-20T00:00:00Z',
+            updated: '2023-09-21T00:00:00Z'
+          }
+        }
+      })
+
+      it('can deliver an Update of a reply', async () => {
+        const inbox = actor.inbox
+        const res = await deliverPeer(username, inbox, remoteActivity, { fragment: true })
+        assert.ok(
+          res.status >= 200 && res.status < 300,
+          `Bad status ${res.status} for delivery to ${inbox}: ${res.text}`
+        )
+      })
+
+      it('fetches the parent note from the peer', async () => {
+        assert.ok(getRequestHeaders(parentNote.id))
+      })
+
+      it("signs the parent fetch with the recipient's key", async () => {
+        const expected =
+          typeof actor.publicKey === 'string'
+            ? actor.publicKey
+            : actor.publicKey.id
+        const header = getRequestHeaders(parentNote.id)?.signature
+        assert.ok(header, 'No Signature header on parent fetch')
+        const match = /keyId="([^"]+)"/.exec(header)
+        assert.ok(match, `No keyId in Signature header ${header}`)
+        assert.strictEqual(match[1], expected)
+      })
+    })
+
+    describe('Remote Update with unfetchable inReplyTo', () => {
+      const username = 'missingupdatereplier'
+      let actor
+      let token
+      let remoteActivity
+
+      before(async () => {
+        [actor, token] = await registerActor()
+        const remoteActor = await makePeerActor(username)
+        setActorStatus('missingparent', 404, PEER_DOMAIN)
+        remoteActivity = {
+          id: nockFormat({ username, type: 'Update', num: 1, domain: PEER_DOMAIN }),
+          type: 'Update',
+          actor: remoteActor.id,
+          to: [actor.id],
+          object: {
+            id: nockFormat({ username, type: 'Note', num: 1, domain: PEER_DOMAIN }),
+            type: 'Note',
+            attributedTo: remoteActor.id,
+            contentMap: {
+              en: 'An updated reply to a note that cannot be fetched'
+            },
+            inReplyTo: nockFormat({ username: 'missingparent', type: 'Note', num: 3, domain: PEER_DOMAIN }),
+            published: '2023-09-20T00:00:00Z',
+            updated: '2023-09-21T00:00:00Z'
+          }
+        }
+      })
+
+      after(() => {
+        clearActorStatus('missingparent', PEER_DOMAIN)
+      })
+
+      it('can deliver an Update of a reply to an unfetchable note', async () => {
+        const inbox = actor.inbox
+        const res = await deliverPeer(username, inbox, remoteActivity, { fragment: true })
+        assert.ok(
+          res.status >= 200 && res.status < 300,
+          `Bad status ${res.status} for delivery to ${inbox}: ${res.text}`
+        )
+      })
+
+      it("appears in the addressee's inbox", async () => {
+        assert(await isInStream(actor.inbox, remoteActivity, token))
+      })
+    })
+
+    describe('Remote Update of a reply to a local note', () => {
+      const username = 'localreplier'
+      let actor
+      let token
+      let createNote
+      let remoteNote
+      let remoteActivity
+
+      before(async () => {
+        [actor, token] = await registerActor()
+        createNote = await doActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          to: PUBLIC,
+          type: 'Create',
+          object: {
+            type: 'Note',
+            contentMap: {
+              en: 'A public note that will get a remote reply'
+            }
+          }
+        })
+        const remoteActor = await makePeerActor(username)
+        remoteNote = {
+          id: nockFormat({ username, type: 'Note', num: 1, domain: PEER_DOMAIN }),
+          type: 'Note',
+          attributedTo: remoteActor.id,
+          to: [actor.id, PUBLIC],
+          contentMap: {
+            en: 'An updated reply to a local note'
+          },
+          inReplyTo: createNote.object.id,
+          published: '2023-09-20T00:00:00Z',
+          updated: '2023-09-21T00:00:00Z'
+        }
+        remoteActivity = {
+          id: nockFormat({ username, type: 'Update', num: 1, domain: PEER_DOMAIN }),
+          type: 'Update',
+          actor: remoteActor.id,
+          to: [actor.id],
+          object: remoteNote
+        }
+      })
+
+      it('can deliver an Update of a reply to a local note', async () => {
+        const inbox = actor.inbox
+        const res = await deliverPeer(username, inbox, remoteActivity, { fragment: true })
+        assert.ok(
+          res.status >= 200 && res.status < 300,
+          `Bad status ${res.status} for delivery to ${inbox}: ${res.text}`
+        )
+      })
+
+      it("appears in the local note's replies collection", async () => {
+        assert(await isInStream(createNote.object.replies, remoteNote.id, token))
+      })
+    })
+
+    describe('Remote Undo Like Activity', () => {
+      const username = 'undolikepeer'
+      let actor1
+      let token1
+      let createNote
+      let like
+
+      before(async () => {
+        [actor1, token1] = await registerActor()
+        const remoteActor = await makePeerActor(username)
+        createNote = await doActivity(actor1, token1, {
+          '@context': AS2_CONTEXT,
+          to: [PUBLIC],
+          type: 'Create',
+          object: {
+            type: 'Note',
+            contentMap: { en: 'Hello, world!' }
+          }
+        })
+        await settle()
+        like = {
+          id: nockFormat({ username, type: 'Like', num: 1, domain: PEER_DOMAIN }),
+          type: 'Like',
+          actor: remoteActor.id,
+          to: [PUBLIC, actor1.id],
+          object: createNote.object.id
+        }
+        const liked = await deliverPeer(username, actor1.inbox, like)
+        assert.strictEqual(liked.status, 202, liked.text)
+        assert(await isInStream(createNote.object.likes, like, token1))
+        const likes = await getObject(createNote.object.likes.id, token1)
+        assert.strictEqual(likes.totalItems, 1)
+        const undone = await deliverPeer(username, actor1.inbox, {
+          id: nockFormat({ username, type: 'Undo', num: 1, domain: PEER_DOMAIN }),
+          type: 'Undo',
+          to: [PUBLIC, actor1.id],
+          object: like
+        })
+        assert.strictEqual(undone.status, 202, undone.text)
+      })
+
+      it('activity is not in object likes stream', async () => {
+        assert(!(await isInStream(createNote.object.likes, like, token1)))
+      })
+
+      it('object likes count is correct', async () => {
+        const likes = await getObject(createNote.object.likes.id, token1)
+        assert.strictEqual(likes.totalItems, 0)
+      })
+    })
+
+    describe('Remote Undo Announce Activity', () => {
+      const username = 'undoannouncepeer'
+      let actor1
+      let token1
+      let createNote
+      let share
+
+      before(async () => {
+        [actor1, token1] = await registerActor()
+        const remoteActor = await makePeerActor(username)
+        createNote = await doActivity(actor1, token1, {
+          '@context': AS2_CONTEXT,
+          to: [PUBLIC],
+          type: 'Create',
+          object: {
+            type: 'Note',
+            contentMap: { en: 'Hello, world!' }
+          }
+        })
+        await settle()
+        share = {
+          id: nockFormat({ username, type: 'Announce', num: 1, domain: PEER_DOMAIN }),
+          type: 'Announce',
+          actor: remoteActor.id,
+          to: [PUBLIC, actor1.id],
+          object: createNote.object.id
+        }
+        const shared = await deliverPeer(username, actor1.inbox, share)
+        assert.strictEqual(shared.status, 202, shared.text)
+        assert(await isInStream(createNote.object.shares, share, token1))
+        const shares = await getObject(createNote.object.shares.id, token1)
+        assert.strictEqual(shares.totalItems, 1)
+        const undone = await deliverPeer(username, actor1.inbox, {
+          id: nockFormat({ username, type: 'Undo', num: 1, domain: PEER_DOMAIN }),
+          type: 'Undo',
+          to: [PUBLIC, actor1.id],
+          object: share
+        })
+        assert.strictEqual(undone.status, 202, undone.text)
+      })
+
+      it('activity is not in object shares stream', async () => {
+        assert(!(await isInStream(createNote.object.shares, share, token1)))
+      })
+
+      it('object shares count is correct', async () => {
+        const shares = await getObject(createNote.object.shares.id, token1)
+        assert.strictEqual(shares.totalItems, 0)
+      })
+    })
+
+    describe('Blocklist file', () => {
+      const blockedDomain = 'blocked.example'
+      const unblockedDomain = 'unblocked.example'
+      let fixture
+      let csvDir
+      let actor
+      let token
+      let created
+
+      before(async () => {
+        nockSetup(blockedDomain)
+        nockSetup(unblockedDomain)
+        csvDir = await fs.promises.mkdtemp(path.join(tmpdir(), 'onepage-pub-blocklist-'))
+        const blocklist = path.join(csvDir, 'blocklist.csv')
+        await fs.promises.writeFile(blocklist, `${blockedDomain},suspend\n`)
+        fixture = await makeLocalApp({ OPP_BLOCK_LIST: blocklist })
+        const username = 'blocklistowner'
+        const password = 'blocklistpassword'
+        const registration = await fixture.request.post('/register')
+          .type('form')
+          .send({ username, password, confirmation: password })
+          .expect(200)
+        token = registration.text.match(/<span class="token">(.*?)<\/span>/)[1]
+        const webfinger = await fixture.request.get('/.well-known/webfinger')
+          .set('Host', LOCAL_HOST)
+          .query({ resource: `acct:${username}@${LOCAL_HOST}` })
+          .expect(200)
+        const profile = await fixture.request.get(new URL(webfinger.body.links[0].href).pathname)
+          .set('Accept', AS2)
+          .expect(200)
+        actor = profile.body
+        const activity = await fixture.request.post(new URL(actor.outbox).pathname)
+          .set('Content-Type', AS2)
+          .set('Authorization', `Bearer ${token}`)
+          .send({
+            to: [PUBLIC],
+            type: 'Create',
+            object: {
+              type: 'Note',
+              contentMap: {
+                en: 'Hello, World!'
+              }
+            }
+          })
+          .expect(201)
+        created = activity.body
+      })
+
+      after(async () => {
+        try {
+          if (fixture) await fixture.close()
+        } finally {
+          if (csvDir) await fs.promises.rm(csvDir, { recursive: true, force: true })
+        }
+      })
+
+      const incomingActivity = (username, domain) => ({
+        id: nockFormat({ username, type: 'Create', num: 1, domain }),
+        type: 'Create',
+        actor: nockFormat({ username, domain }),
+        to: [actor.id],
+        object: {
+          id: nockFormat({ username, type: 'Note', num: 1, domain }),
+          type: 'Note',
+          attributedTo: nockFormat({ username, domain }),
+          contentMap: {
+            en: `Hello, ${actor.name}!`
+          }
+        }
+      })
+
+      const inboxItems = async () => {
+        const inbox = await fixture.request.get(new URL(actor.inbox).pathname)
+          .set('Authorization', `Bearer ${token}`)
+          .expect(200)
+        const pageUrl = new URL(idOf(inbox.body.first))
+        const page = await fixture.request.get(pageUrl.pathname + pageUrl.search)
+          .set('Authorization', `Bearer ${token}`)
+          .expect(200)
+        assert.ok(Array.isArray(page.body.orderedItems))
+        return page.body.orderedItems
+      }
+
+      it('can receive from unblocked', async () => {
+        const username = 'unblockedreader'
+        const activity = incomingActivity(username, unblockedDomain)
+        const res = await deliverPeer(username, actor.inbox, activity, {
+          domain: unblockedDomain,
+          client: fixture.request,
+          fragment: true
+        })
+        assert.strictEqual(res.status, 202, res.text)
+        const items = await inboxItems()
+        assert.ok(items.some(item => idOf(item) === activity.id))
+      })
+
+      it('cannot receive from blocked', async () => {
+        const username = 'blockedreader'
+        const activity = incomingActivity(username, blockedDomain)
+        const res = await deliverPeer(username, actor.inbox, activity, {
+          domain: blockedDomain,
+          client: fixture.request,
+          fragment: true
+        })
+        assert.strictEqual(res.status, 403, res.text)
+        const items = await inboxItems()
+        assert.ok(!items.some(item => idOf(item) === activity.id))
+      })
+
+      it('will accept read from unblocked', async () => {
+        const res = await requestPeerRead('unblockedreader', created.object.id, {
+          domain: unblockedDomain,
+          client: fixture.request
+        })
+        assert.strictEqual(res.status, 200, res.text)
+        assert.strictEqual(res.body.id, created.object.id)
+      })
+
+      it('will not accept read from blocked', async () => {
+        const res = await requestPeerRead('blockedreader', created.object.id, {
+          domain: blockedDomain,
+          client: fixture.request
+        })
+        assert.ok([401, 403].includes(res.status), `Unexpected status ${res.status}: ${res.text}`)
+      })
+    })
+
+    describe('Reading local objects expands remote references selectively', () => {
+      const username = 'expansionreader'
+      let actor
+      let token
+      let remoteReader
+      let remoteInReplyTo
+      let remoteItem
+      let localItem
+      let collectionPage
+      let note
+
+      before(async () => {
+        [actor, token] = await registerActor()
+        remoteReader = await makePeerActor(username)
+        remoteInReplyTo = await makePeerObject(username, 'Note', 1)
+        remoteItem = await makePeerObject(username, 'Note', 2)
+        localItem = await doActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          to: PUBLIC,
+          type: 'Create',
+          object: {
+            type: 'Note',
+            inReplyTo: remoteInReplyTo.id,
+            contentMap: {
+              en: 'A local collection item'
+            }
+          }
+        })
+        collectionPage = await doActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          to: PUBLIC,
+          type: 'Create',
+          object: {
+            type: 'OrderedCollectionPage',
+            orderedItems: [
+              localItem.object.id,
+              remoteItem.id
+            ],
+            nameMap: {
+              en: 'Collection page with local and remote references'
+            }
+          }
+        })
+        note = await doActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          to: PUBLIC,
+          type: 'Create',
+          object: {
+            type: 'Note',
+            inReplyTo: remoteInReplyTo.id,
+            contentMap: {
+              en: 'A local note with a remote parent'
+            }
+          }
+        })
+      })
+
+      const getObjectAsRemoteReader = async (id) => {
+        const res = await requestPeerRead(remoteReader.preferredUsername, id, { fragment: true })
+        assert.strictEqual(res.status, 200, res.text)
+        return res.body
+      }
+
+      describe('Collection items', () => {
+        it('expands local items but not remote items for a remote subject', async () => {
+          const object = await getObjectAsRemoteReader(collectionPage.object.id)
+          assert.strictEqual(object.id, collectionPage.object.id)
+          assert.strictEqual(object.type, 'OrderedCollectionPage')
+          assert.ok(Array.isArray(object.orderedItems))
+          assert.strictEqual(object.orderedItems.length, 2)
+          assert.strictEqual(object.orderedItems[0].id, localItem.object.id)
+          assert.strictEqual(
+            object.orderedItems[0].contentMap.en,
+            'A local collection item'
+          )
+          assert.strictEqual(object.orderedItems[0].inReplyTo, remoteInReplyTo.id)
+          assert.strictEqual(object.orderedItems[1], remoteItem.id)
+        })
+
+        it('expands local items and remote items for a local subject', async () => {
+          const object = await getObject(collectionPage.object.id, token)
+          assert.strictEqual(object.id, collectionPage.object.id)
+          assert.strictEqual(object.type, 'OrderedCollectionPage')
+          assert.ok(Array.isArray(object.orderedItems))
+          assert.strictEqual(object.orderedItems.length, 2)
+          assert.strictEqual(object.orderedItems[0].id, localItem.object.id)
+          assert.strictEqual(
+            object.orderedItems[0].contentMap.en,
+            'A local collection item'
+          )
+          assert.strictEqual(object.orderedItems[0].inReplyTo.id, remoteInReplyTo.id)
+          assert.deepStrictEqual(object.orderedItems[0].inReplyTo, {
+            id: remoteInReplyTo.id,
+            type: 'Note'
+          })
+          assert.strictEqual(object.orderedItems[1].id, remoteItem.id)
+          assert.strictEqual(object.orderedItems[1].type, 'Note')
+          assert.strictEqual(
+            idOf(object.orderedItems[1].attributedTo),
+            idOf(remoteItem.attributedTo)
+          )
+        })
+      })
+
+      describe('Non-collection object properties', () => {
+        it('does not expand remote properties for a remote subject', async () => {
+          const object = await getObjectAsRemoteReader(note.object.id)
+          assert.strictEqual(object.id, note.object.id)
+          assert.strictEqual(object.type, 'Note')
+          assert.strictEqual(
+            object.contentMap.en,
+            'A local note with a remote parent'
+          )
+          assert.strictEqual(object.inReplyTo, remoteInReplyTo.id)
+        })
+
+        it('expands remote properties for a local subject', async () => {
+          const object = await getObject(note.object.id, token)
+          assert.strictEqual(object.id, note.object.id)
+          assert.strictEqual(object.type, 'Note')
+          assert.strictEqual(
+            object.contentMap.en,
+            'A local note with a remote parent'
+          )
+          assert.strictEqual(object.inReplyTo.id, remoteInReplyTo.id)
+          assert.deepStrictEqual(object.inReplyTo, {
+            id: remoteInReplyTo.id,
+            type: 'Note'
+          })
+        })
+      })
+    })
+  })
 })
 
 describe('onepage.pub', () => {
@@ -4316,83 +5073,6 @@ describe('onepage.pub', () => {
     child.kill('SIGTERM')
     remote.kill('SIGTERM')
     client.close()
-  })
-
-  describe('Remote delivery', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-
-    before(async () => {
-      [actor1, token1] = await registerActor(MAIN_PORT);
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-    })
-
-    it('sends to remote addressees', async () => {
-      const activity = {
-        '@context': AS2_CONTEXT,
-        type: 'IntransitiveActivity',
-        to: actor2.id
-      }
-      const res = await fetch(actor1.outbox, {
-        method: 'POST',
-        headers: {
-          'Content-Type':
-            'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
-          Authorization: `Bearer ${token1}`
-        },
-        body: JSON.stringify(activity)
-      })
-      const body = await res.text()
-      const obj = JSON.parse(body)
-      await settle(MAIN_PORT)
-      const inboxRes = await fetch(actor2.inbox, {
-        headers: { Authorization: `Bearer ${token2}` }
-      })
-      assert(inboxRes.ok)
-      const inbox = await inboxRes.json()
-      const inboxPageRes = await fetch(inbox.first.id, {
-        headers: { Authorization: `Bearer ${token2}` }
-      })
-      assert(inboxPageRes.ok)
-      const inboxPage = await inboxPageRes.json()
-      assert(inboxPage)
-      assert(Array.isArray(inboxPage.orderedItems))
-      assert(inboxPage.orderedItems.some((act) => act.id === obj.id))
-    })
-
-    it('receives from remote senders', async () => {
-      const activity = {
-        '@context': AS2_CONTEXT,
-        type: 'IntransitiveActivity',
-        to: actor1.id
-      }
-      const res = await fetch(actor2.outbox, {
-        method: 'POST',
-        headers: {
-          'Content-Type':
-            'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
-          Authorization: `Bearer ${token2}`
-        },
-        body: JSON.stringify(activity)
-      })
-      const body = await res.text()
-      const obj = JSON.parse(body)
-      // Wait for delivery!
-      await settle(REMOTE_PORT)
-      const inbox = await (
-        await fetch(actor1.inbox, {
-          headers: { Authorization: `Bearer ${token1}` }
-        })
-      ).json()
-      const inboxPage = await (
-        await fetch(inbox.first.id, {
-          headers: { Authorization: `Bearer ${token1}` }
-        })
-      ).json()
-      assert(inboxPage.orderedItems.some((act) => act.id === obj.id))
-    })
   })
 
   describe('Remote Follow Activity', () => {
@@ -5129,130 +5809,6 @@ describe('onepage.pub', () => {
     })
   })
 
-  describe('Remote Undo Like Activity', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let createNote = null
-    let like = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-      const follow = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [actor1.id],
-        type: 'Follow',
-        object: actor1.id
-      })
-      await settle(REMOTE_PORT)
-      await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: [actor2.id],
-        type: 'Accept',
-        object: follow.id
-      })
-      await settle(MAIN_PORT)
-      createNote = await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, world!'
-          }
-        }
-      })
-      await settle(MAIN_PORT)
-      like = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC, actor1.id],
-        type: 'Like',
-        object: createNote.object.id
-      })
-      await settle(REMOTE_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC, actor1.id],
-        type: 'Undo',
-        object: like.id
-      })
-      await settle(REMOTE_PORT)
-    })
-
-    it('activity is not in object likes stream', async () => {
-      assert(!(await isInStream(createNote.object.likes, like, token1)))
-    })
-
-    it('object likes count is correct', async () => {
-      const likes = await getObject(createNote.object.likes.id, token1)
-      assert.strictEqual(likes.totalItems, 0)
-    })
-  })
-
-  describe('Remote Undo Announce Activity', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let createNote = null
-    let share = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-      const follow = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [actor1.id],
-        type: 'Follow',
-        object: actor1.id
-      })
-      await settle(REMOTE_PORT)
-      await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: [actor2.id],
-        type: 'Accept',
-        object: follow.id
-      })
-      await settle(MAIN_PORT)
-      createNote = await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, world!'
-          }
-        }
-      })
-      await settle(MAIN_PORT)
-      share = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC, actor1.id],
-        type: 'Announce',
-        object: createNote.object.id
-      })
-      await settle(REMOTE_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC, actor1.id],
-        type: 'Undo',
-        object: share.id
-      })
-      await settle(REMOTE_PORT)
-    })
-
-    it('activity is not in object shares stream', async () => {
-      assert(!(await isInStream(createNote.object.shares, share, token1)))
-    })
-
-    it('object shares count is correct', async () => {
-      const shares = await getObject(createNote.object.shares.id, token1)
-      assert.strictEqual(shares.totalItems, 0)
-    })
-  })
-
   describe('Remote Undo Follow Activity', () => {
     let actor1 = null
     let token1 = null
@@ -5807,78 +6363,6 @@ describe('onepage.pub', () => {
     })
   })
 
-  describe('Blocklist file', () => {
-    let [actor1, token1] = [null, null]
-    let [actor2, token2] = [null, null]
-    let [actor3, token3] = [null, null]
-    let server = null
-    let created = null
-    before(async () => {
-      // TODO: figure out how to set the path for the blocklist better
-      server = await startServer(FOURTH_PORT, {
-        OPP_BLOCK_LIST: path.join('.', 'blocklist.csv')
-      });
-      [actor1, token1] = await registerActor(MAIN_PORT);
-      [actor2, token2] = await registerActor(REMOTE_PORT);
-      [actor3, token3] = await registerActor(FOURTH_PORT)
-      created = await doActivity(actor3, token3, {
-        to: [PUBLIC],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, World!'
-          }
-        }
-      })
-      await settle(FOURTH_PORT)
-    })
-    after(async () => {
-      await settle(MAIN_PORT)
-      await settle(REMOTE_PORT)
-      await settle(FOURTH_PORT)
-      server.kill()
-    })
-
-    it('can receive from unblocked', async () => {
-      const activity = await doActivity(actor1, token1, {
-        to: [actor3.id],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: `Hello, ${actor3.name}!`
-          }
-        }
-      })
-      await settle(MAIN_PORT)
-      assert.ok(isInStream(actor3.inbox, activity, token3))
-    })
-
-    it('cannot receive from blocked', async () => {
-      const activity = await doActivity(actor2, token2, {
-        to: [actor3.id],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: `Hello, ${actor3.name}!`
-          }
-        }
-      })
-      await settle(REMOTE_PORT)
-      assert.ok(!(await isInStream(actor3.inbox, activity, token3)))
-    })
-
-    it('will accept read from unblocked', async () => {
-      assert.ok(await canGetProxy(created.object.id, actor1, token1))
-    })
-
-    it('will not accept read from blocked', async () => {
-      assert.ok(!(await canGetProxy(created.object.id, actor2, token2)))
-    })
-  })
-
   describe('Validate OAuth client ID', () => {
     let actor = null
     let authz = null
@@ -6072,371 +6556,6 @@ describe('onepage.pub', () => {
       )
       assert(body5.includes('Authorize'))
       assert(body5.includes(CLIENT_ID))
-    })
-  })
-
-  describe('HTTP Signature with fragment in ID', async () => {
-    let actor = null
-    let peer = null
-    let pair = null
-    const keyId = `https://localhost:${FIFTH_PORT}/actor#main-key`
-    let clientActor = null
-    let clientNote = null
-    let clientActivity = null
-
-    before(async () => {
-      [actor] = await registerActor()
-      pair = await generateKeyPair('rsa', {
-        modulusLength: 2048,
-        privateKeyEncoding: {
-          type: 'pkcs1',
-          format: 'pem'
-        },
-        publicKeyEncoding: {
-          type: 'pkcs1',
-          format: 'pem'
-        }
-      })
-      clientActor = {
-        id: `https://localhost:${FIFTH_PORT}/actor`,
-        type: 'Person',
-        preferredUsername: 'peer',
-        publicKey: {
-          id: `https://localhost:${FIFTH_PORT}/actor#main-key`,
-          owner: `https://localhost:${FIFTH_PORT}/actor`,
-          publicKeyPem: pair.publicKey
-        },
-        published: '2023-09-20T00:00:00Z'
-      }
-      clientNote = {
-        id: `https://localhost:${FIFTH_PORT}/note`,
-        type: 'Note',
-        contentMap: {
-          en: 'Hello, World!'
-        },
-        published: '2023-09-20T00:00:00Z'
-      }
-      clientActivity = {
-        id: `https://localhost:${FIFTH_PORT}/activity`,
-        actor: {
-          id: clientActor.id,
-          type: clientActor.type,
-          preferredUsername: clientActor.preferredUsername
-        },
-        type: 'Create',
-        to: [actor.id],
-        object: clientNote
-      }
-      peer = https.createServer(
-        {
-          key: fs.readFileSync('localhost.key'),
-          cert: fs.readFileSync('localhost.crt')
-        },
-        (req, res) => {
-          if (req.url === '/actor') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(
-              JSON.stringify({
-                '@context': AS2_CONTEXT,
-                ...clientActor
-              })
-            )
-          } else if (req.url === '/note') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(
-              JSON.stringify({
-                '@context': AS2_CONTEXT,
-                ...clientNote
-              })
-            )
-          } else if (req.url === '/activity') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(
-              JSON.stringify({
-                '@context': AS2_CONTEXT,
-                ...clientActivity
-              })
-            )
-          } else {
-            res.writeHead(404)
-            res.end('Not found')
-          }
-        }
-      )
-      peer.listen(FIFTH_PORT)
-    })
-
-    after(async () => {
-      peer.close()
-    })
-
-    it('Can send a signed request', async () => {
-      const inbox = actor.inbox
-      const date = new Date().toUTCString()
-      const body = JSON.stringify({
-        '@context': AS2_CONTEXT,
-        ...clientActivity
-      })
-      const hash = crypto.createHash('sha256')
-      hash.update(body)
-      const digest = `sha-256=${hash.digest('base64')}`
-
-      const header = await signRequest(
-        keyId,
-        pair.privateKey,
-        'POST',
-        inbox,
-        date,
-        digest
-      )
-      const res = await fetch(inbox, {
-        method: 'POST',
-        headers: {
-          'Content-Type': AS2_MEDIA_TYPE,
-          Signature: header,
-          Date: date,
-          Digest: digest
-        },
-        body
-      })
-      const resBody = await res.text()
-      assert.ok(
-        res.status >= 200 && res.status < 300,
-        `Bad status ${res.status} for delivery to ${inbox}: ${resBody}`
-      )
-    })
-  })
-
-  describe('HTTP Signature with key rotation', async () => {
-    let actor = null
-    let peer = null
-    let pair = null
-    const keyId = `https://localhost:${FIFTH_PORT}/actor#main-key`
-    let clientActor = null
-    let clientNote1 = null
-    let clientNote2 = null
-    let clientActivity1 = null
-    let clientActivity2 = null
-
-    before(async () => {
-      [actor] = await registerActor()
-      pair = await generateKeyPair('rsa', {
-        modulusLength: 2048,
-        privateKeyEncoding: {
-          type: 'pkcs1',
-          format: 'pem'
-        },
-        publicKeyEncoding: {
-          type: 'pkcs1',
-          format: 'pem'
-        }
-      })
-      clientActor = {
-        id: `https://localhost:${FIFTH_PORT}/actor`,
-        type: 'Person',
-        preferredUsername: 'peer',
-        publicKey: {
-          id: `https://localhost:${FIFTH_PORT}/actor#main-key`,
-          owner: `https://localhost:${FIFTH_PORT}/actor`,
-          publicKeyPem: pair.publicKey
-        },
-        published: '2023-09-20T00:00:00Z'
-      }
-      clientNote1 = {
-        id: `https://localhost:${FIFTH_PORT}/note/1`,
-        type: 'Note',
-        contentMap: {
-          en: 'Hello, World!'
-        },
-        published: '2023-09-20T00:00:00Z'
-      }
-      clientNote2 = {
-        id: `https://localhost:${FIFTH_PORT}/note/2`,
-        type: 'Note',
-        contentMap: {
-          en: 'Hello, World!'
-        },
-        published: '2023-09-20T00:00:01Z'
-      }
-      clientActivity1 = {
-        id: `https://localhost:${FIFTH_PORT}/activity/1`,
-        actor: {
-          id: clientActor.id,
-          type: clientActor.type,
-          preferredUsername: clientActor.preferredUsername
-        },
-        type: 'Create',
-        to: [actor.id],
-        object: clientNote1
-      }
-      clientActivity2 = {
-        id: `https://localhost:${FIFTH_PORT}/activity/2`,
-        actor: {
-          id: clientActor.id,
-          type: clientActor.type,
-          preferredUsername: clientActor.preferredUsername
-        },
-        type: 'Create',
-        to: [actor.id],
-        object: clientNote2
-      }
-      peer = https.createServer(
-        {
-          key: fs.readFileSync('localhost.key'),
-          cert: fs.readFileSync('localhost.crt')
-        },
-        (req, res) => {
-          if (req.url === '/actor') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(
-              JSON.stringify({
-                '@context': AS2_CONTEXT,
-                ...clientActor
-              })
-            )
-          } else if (req.url === '/note/1') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(
-              JSON.stringify({
-                '@context': AS2_CONTEXT,
-                ...clientNote1
-              })
-            )
-          } else if (req.url === '/note/2') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(
-              JSON.stringify({
-                '@context': AS2_CONTEXT,
-                ...clientNote2
-              })
-            )
-          } else if (req.url === '/activity/1') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(
-              JSON.stringify({
-                '@context': AS2_CONTEXT,
-                ...clientActivity1
-              })
-            )
-          } else if (req.url === '/activity/2') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(
-              JSON.stringify({
-                '@context': AS2_CONTEXT,
-                ...clientActivity2
-              })
-            )
-          } else {
-            res.writeHead(404)
-            res.end('Not found')
-          }
-        }
-      )
-      peer.listen(FIFTH_PORT)
-    })
-
-    after(async () => {
-      peer.close()
-    })
-
-    it('Can send a signed request', async () => {
-      const inbox = actor.inbox
-      const date = new Date().toUTCString()
-      const body = JSON.stringify({
-        '@context': AS2_CONTEXT,
-        ...clientActivity1
-      })
-      const hash = crypto.createHash('sha256')
-      hash.update(body)
-      const digest = `sha-256=${hash.digest('base64')}`
-
-      const header = await signRequest(
-        keyId,
-        pair.privateKey,
-        'POST',
-        inbox,
-        date,
-        digest
-      )
-      const res = await fetch(inbox, {
-        method: 'POST',
-        headers: {
-          'Content-Type': AS2_MEDIA_TYPE,
-          Signature: header,
-          Date: date,
-          Digest: digest
-        },
-        body
-      })
-      const resBody = await res.text()
-      assert.ok(
-        res.status >= 200 && res.status < 300,
-        `Bad status ${res.status} for delivery to ${inbox}: ${resBody}`
-      )
-    })
-
-    it('Can send a signed request with a rotated key', async () => {
-      pair = await generateKeyPair('rsa', {
-        modulusLength: 2048,
-        privateKeyEncoding: {
-          type: 'pkcs1',
-          format: 'pem'
-        },
-        publicKeyEncoding: {
-          type: 'pkcs1',
-          format: 'pem'
-        }
-      })
-      clientActor.publicKey.publicKeyPem = pair.publicKey
-      const inbox = actor.inbox
-      const date = new Date().toUTCString()
-      const body = JSON.stringify({
-        '@context': AS2_CONTEXT,
-        ...clientActivity2
-      })
-      const hash = crypto.createHash('sha256')
-      hash.update(body)
-      const digest = `sha-256=${hash.digest('base64')}`
-
-      const header = await signRequest(
-        keyId,
-        pair.privateKey,
-        'POST',
-        inbox,
-        date,
-        digest
-      )
-      const res = await fetch(inbox, {
-        method: 'POST',
-        headers: {
-          'Content-Type': AS2_MEDIA_TYPE,
-          Signature: header,
-          Date: date,
-          Digest: digest
-        },
-        body
-      })
-      const resBody = await res.text()
-      assert.ok(
-        res.status >= 200 && res.status < 300,
-        `Bad status ${res.status} for delivery to ${inbox}: ${resBody}`
-      )
     })
   })
 
@@ -6912,579 +7031,6 @@ describe('onepage.pub', () => {
     })
   })
 
-  describe('Remote Create with unfetchable inReplyTo', () => {
-    let actor = null
-    let token = null
-    let peer = null
-    let pair = null
-    const keyId = `https://localhost:${FIFTH_PORT}/actor#main-key`
-    let remoteActor = null
-    let remoteNote = null
-    let remoteActivity = null
-
-    before(async () => {
-      [actor, token] = await registerActor()
-      pair = await generateKeyPair('rsa', {
-        modulusLength: 2048,
-        privateKeyEncoding: {
-          type: 'pkcs1',
-          format: 'pem'
-        },
-        publicKeyEncoding: {
-          type: 'pkcs1',
-          format: 'pem'
-        }
-      })
-      remoteActor = {
-        id: `https://localhost:${FIFTH_PORT}/actor`,
-        type: 'Person',
-        preferredUsername: 'replier',
-        publicKey: {
-          id: keyId,
-          owner: `https://localhost:${FIFTH_PORT}/actor`,
-          publicKeyPem: pair.publicKey
-        },
-        published: '2023-09-20T00:00:00Z'
-      }
-      remoteNote = {
-        id: `https://localhost:${FIFTH_PORT}/note`,
-        type: 'Note',
-        attributedTo: remoteActor.id,
-        contentMap: {
-          en: 'A reply to a note that cannot be fetched'
-        },
-        inReplyTo: `https://localhost:${BAD_PORT}/user/nonexistent/note/1`,
-        published: '2023-09-20T00:00:00Z'
-      }
-      remoteActivity = {
-        id: `https://localhost:${FIFTH_PORT}/activity`,
-        type: 'Create',
-        actor: remoteActor.id,
-        to: [actor.id],
-        object: remoteNote
-      }
-      peer = https.createServer(
-        {
-          key: fs.readFileSync('localhost.key'),
-          cert: fs.readFileSync('localhost.crt')
-        },
-        (req, res) => {
-          if (req.url === '/actor') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(
-              JSON.stringify({
-                '@context': AS2_CONTEXT,
-                ...remoteActor
-              })
-            )
-          } else if (req.url === '/note') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(
-              JSON.stringify({
-                '@context': AS2_CONTEXT,
-                ...remoteNote
-              })
-            )
-          } else {
-            res.writeHead(404)
-            res.end('Not found')
-          }
-        }
-      )
-      peer.listen(FIFTH_PORT)
-    })
-
-    after(async () => {
-      peer.close()
-    })
-
-    it('can deliver a reply to an unfetchable note', async () => {
-      const inbox = actor.inbox
-      const date = new Date().toUTCString()
-      const body = JSON.stringify({
-        '@context': AS2_CONTEXT,
-        ...remoteActivity
-      })
-      const hash = crypto.createHash('sha256')
-      hash.update(body)
-      const digest = `sha-256=${hash.digest('base64')}`
-
-      const header = await signRequest(
-        keyId,
-        pair.privateKey,
-        'POST',
-        inbox,
-        date,
-        digest
-      )
-      const res = await fetch(inbox, {
-        method: 'POST',
-        headers: {
-          'Content-Type': AS2_MEDIA_TYPE,
-          Signature: header,
-          Date: date,
-          Digest: digest
-        },
-        body
-      })
-      const resBody = await res.text()
-      assert.ok(
-        res.status >= 200 && res.status < 300,
-        `Bad status ${res.status} for delivery to ${inbox}: ${resBody}`
-      )
-    })
-
-    it("appears in the addressee's inbox", async () => {
-      assert(await isInStream(actor.inbox, remoteActivity, token))
-    })
-  })
-
-  describe('Remote Update of a reply signs the inReplyTo fetch as the recipient', () => {
-    let actor = null
-    let peer = null
-    let pair = null
-    const keyId = `https://localhost:${FIFTH_PORT}/actor#main-key`
-    let remoteActor = null
-    let parentNote = null
-    let remoteNote = null
-    let remoteActivity = null
-    const parentSignatures = []
-
-    before(async () => {
-      [actor] = await registerActor()
-      pair = await generateKeyPair('rsa', {
-        modulusLength: 2048,
-        privateKeyEncoding: {
-          type: 'pkcs1',
-          format: 'pem'
-        },
-        publicKeyEncoding: {
-          type: 'pkcs1',
-          format: 'pem'
-        }
-      })
-      remoteActor = {
-        id: `https://localhost:${FIFTH_PORT}/actor`,
-        type: 'Person',
-        preferredUsername: 'updater',
-        publicKey: {
-          id: keyId,
-          owner: `https://localhost:${FIFTH_PORT}/actor`,
-          publicKeyPem: pair.publicKey
-        },
-        published: '2023-09-20T00:00:00Z'
-      }
-      parentNote = {
-        id: `https://localhost:${FIFTH_PORT}/parent`,
-        type: 'Note',
-        attributedTo: remoteActor.id,
-        contentMap: {
-          en: 'An original note'
-        },
-        published: '2023-09-20T00:00:00Z'
-      }
-      remoteNote = {
-        id: `https://localhost:${FIFTH_PORT}/reply`,
-        type: 'Note',
-        attributedTo: remoteActor.id,
-        contentMap: {
-          en: 'An updated reply'
-        },
-        inReplyTo: parentNote.id,
-        published: '2023-09-20T00:00:00Z',
-        updated: '2023-09-21T00:00:00Z'
-      }
-      remoteActivity = {
-        id: `https://localhost:${FIFTH_PORT}/update`,
-        type: 'Update',
-        actor: remoteActor.id,
-        to: [actor.id],
-        object: remoteNote
-      }
-      peer = https.createServer(
-        {
-          key: fs.readFileSync('localhost.key'),
-          cert: fs.readFileSync('localhost.crt')
-        },
-        (req, res) => {
-          if (req.url === '/actor') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(
-              JSON.stringify({
-                '@context': AS2_CONTEXT,
-                ...remoteActor
-              })
-            )
-          } else if (req.url === '/parent') {
-            parentSignatures.push(req.headers.signature)
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(
-              JSON.stringify({
-                '@context': AS2_CONTEXT,
-                ...parentNote
-              })
-            )
-          } else if (req.url === '/reply') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(
-              JSON.stringify({
-                '@context': AS2_CONTEXT,
-                ...remoteNote
-              })
-            )
-          } else {
-            res.writeHead(404)
-            res.end('Not found')
-          }
-        }
-      )
-      peer.listen(FIFTH_PORT)
-    })
-
-    after(async () => {
-      peer.close()
-    })
-
-    it('can deliver an Update of a reply', async () => {
-      const inbox = actor.inbox
-      const date = new Date().toUTCString()
-      const body = JSON.stringify({
-        '@context': AS2_CONTEXT,
-        ...remoteActivity
-      })
-      const hash = crypto.createHash('sha256')
-      hash.update(body)
-      const digest = `sha-256=${hash.digest('base64')}`
-
-      const header = await signRequest(
-        keyId,
-        pair.privateKey,
-        'POST',
-        inbox,
-        date,
-        digest
-      )
-      const res = await fetch(inbox, {
-        method: 'POST',
-        headers: {
-          'Content-Type': AS2_MEDIA_TYPE,
-          Signature: header,
-          Date: date,
-          Digest: digest
-        },
-        body
-      })
-      const resBody = await res.text()
-      assert.ok(
-        res.status >= 200 && res.status < 300,
-        `Bad status ${res.status} for delivery to ${inbox}: ${resBody}`
-      )
-    })
-
-    it('fetches the parent note from the peer', async () => {
-      assert.ok(parentSignatures.length > 0)
-    })
-
-    it("signs the parent fetch with the recipient's key", async () => {
-      const expected =
-        typeof actor.publicKey === 'string'
-          ? actor.publicKey
-          : actor.publicKey.id
-      const header = parentSignatures[0]
-      assert.ok(header, 'No Signature header on parent fetch')
-      const match = /keyId="([^"]+)"/.exec(header)
-      assert.ok(match, `No keyId in Signature header ${header}`)
-      assert.strictEqual(match[1], expected)
-    })
-  })
-
-  describe('Remote Update with unfetchable inReplyTo', () => {
-    let actor = null
-    let token = null
-    let peer = null
-    let pair = null
-    const keyId = `https://localhost:${FIFTH_PORT}/actor#main-key`
-    let remoteActor = null
-    let remoteNote = null
-    let remoteActivity = null
-
-    before(async () => {
-      [actor, token] = await registerActor()
-      pair = await generateKeyPair('rsa', {
-        modulusLength: 2048,
-        privateKeyEncoding: {
-          type: 'pkcs1',
-          format: 'pem'
-        },
-        publicKeyEncoding: {
-          type: 'pkcs1',
-          format: 'pem'
-        }
-      })
-      remoteActor = {
-        id: `https://localhost:${FIFTH_PORT}/actor`,
-        type: 'Person',
-        preferredUsername: 'updater2',
-        publicKey: {
-          id: keyId,
-          owner: `https://localhost:${FIFTH_PORT}/actor`,
-          publicKeyPem: pair.publicKey
-        },
-        published: '2023-09-20T00:00:00Z'
-      }
-      remoteNote = {
-        id: `https://localhost:${FIFTH_PORT}/reply`,
-        type: 'Note',
-        attributedTo: remoteActor.id,
-        contentMap: {
-          en: 'An updated reply to a note that cannot be fetched'
-        },
-        inReplyTo: `https://localhost:${BAD_PORT}/user/nonexistent/note/3`,
-        published: '2023-09-20T00:00:00Z',
-        updated: '2023-09-21T00:00:00Z'
-      }
-      remoteActivity = {
-        id: `https://localhost:${FIFTH_PORT}/update`,
-        type: 'Update',
-        actor: remoteActor.id,
-        to: [actor.id],
-        object: remoteNote
-      }
-      peer = https.createServer(
-        {
-          key: fs.readFileSync('localhost.key'),
-          cert: fs.readFileSync('localhost.crt')
-        },
-        (req, res) => {
-          if (req.url === '/actor') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(
-              JSON.stringify({
-                '@context': AS2_CONTEXT,
-                ...remoteActor
-              })
-            )
-          } else if (req.url === '/reply') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(
-              JSON.stringify({
-                '@context': AS2_CONTEXT,
-                ...remoteNote
-              })
-            )
-          } else {
-            res.writeHead(404)
-            res.end('Not found')
-          }
-        }
-      )
-      peer.listen(FIFTH_PORT)
-    })
-
-    after(async () => {
-      peer.close()
-    })
-
-    it('can deliver an Update of a reply to an unfetchable note', async () => {
-      const inbox = actor.inbox
-      const date = new Date().toUTCString()
-      const body = JSON.stringify({
-        '@context': AS2_CONTEXT,
-        ...remoteActivity
-      })
-      const hash = crypto.createHash('sha256')
-      hash.update(body)
-      const digest = `sha-256=${hash.digest('base64')}`
-
-      const header = await signRequest(
-        keyId,
-        pair.privateKey,
-        'POST',
-        inbox,
-        date,
-        digest
-      )
-      const res = await fetch(inbox, {
-        method: 'POST',
-        headers: {
-          'Content-Type': AS2_MEDIA_TYPE,
-          Signature: header,
-          Date: date,
-          Digest: digest
-        },
-        body
-      })
-      const resBody = await res.text()
-      assert.ok(
-        res.status >= 200 && res.status < 300,
-        `Bad status ${res.status} for delivery to ${inbox}: ${resBody}`
-      )
-    })
-
-    it("appears in the addressee's inbox", async () => {
-      assert(await isInStream(actor.inbox, remoteActivity, token))
-    })
-  })
-
-  describe('Remote Update of a reply to a local note', () => {
-    let actor = null
-    let token = null
-    let createNote = null
-    let peer = null
-    let pair = null
-    const keyId = `https://localhost:${FIFTH_PORT}/actor#main-key`
-    let remoteActor = null
-    let remoteNote = null
-    let remoteActivity = null
-
-    before(async () => {
-      [actor, token] = await registerActor()
-      createNote = await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        to: PUBLIC,
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'A public note that will get a remote reply'
-          }
-        }
-      })
-      pair = await generateKeyPair('rsa', {
-        modulusLength: 2048,
-        privateKeyEncoding: {
-          type: 'pkcs1',
-          format: 'pem'
-        },
-        publicKeyEncoding: {
-          type: 'pkcs1',
-          format: 'pem'
-        }
-      })
-      remoteActor = {
-        id: `https://localhost:${FIFTH_PORT}/actor`,
-        type: 'Person',
-        preferredUsername: 'localreplier',
-        publicKey: {
-          id: keyId,
-          owner: `https://localhost:${FIFTH_PORT}/actor`,
-          publicKeyPem: pair.publicKey
-        },
-        published: '2023-09-20T00:00:00Z'
-      }
-      remoteNote = {
-        id: `https://localhost:${FIFTH_PORT}/reply-to-local`,
-        type: 'Note',
-        attributedTo: remoteActor.id,
-        to: [actor.id, PUBLIC],
-        contentMap: {
-          en: 'An updated reply to a local note'
-        },
-        inReplyTo: createNote.object.id,
-        published: '2023-09-20T00:00:00Z',
-        updated: '2023-09-21T00:00:00Z'
-      }
-      remoteActivity = {
-        id: `https://localhost:${FIFTH_PORT}/update-local`,
-        type: 'Update',
-        actor: remoteActor.id,
-        to: [actor.id],
-        object: remoteNote
-      }
-      peer = https.createServer(
-        {
-          key: fs.readFileSync('localhost.key'),
-          cert: fs.readFileSync('localhost.crt')
-        },
-        (req, res) => {
-          if (req.url === '/actor') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(
-              JSON.stringify({
-                '@context': AS2_CONTEXT,
-                ...remoteActor
-              })
-            )
-          } else if (req.url === '/reply-to-local') {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(
-              JSON.stringify({
-                '@context': AS2_CONTEXT,
-                ...remoteNote
-              })
-            )
-          } else {
-            res.writeHead(404)
-            res.end('Not found')
-          }
-        }
-      )
-      peer.listen(FIFTH_PORT)
-    })
-
-    after(async () => {
-      peer.close()
-    })
-
-    it('can deliver an Update of a reply to a local note', async () => {
-      const inbox = actor.inbox
-      const date = new Date().toUTCString()
-      const body = JSON.stringify({
-        '@context': AS2_CONTEXT,
-        ...remoteActivity
-      })
-      const hash = crypto.createHash('sha256')
-      hash.update(body)
-      const digest = `sha-256=${hash.digest('base64')}`
-
-      const header = await signRequest(
-        keyId,
-        pair.privateKey,
-        'POST',
-        inbox,
-        date,
-        digest
-      )
-      const res = await fetch(inbox, {
-        method: 'POST',
-        headers: {
-          'Content-Type': AS2_MEDIA_TYPE,
-          Signature: header,
-          Date: date,
-          Digest: digest
-        },
-        body
-      })
-      const resBody = await res.text()
-      assert.ok(
-        res.status >= 200 && res.status < 300,
-        `Bad status ${res.status} for delivery to ${inbox}: ${resBody}`
-      )
-    })
-
-    it("appears in the local note's replies collection", async () => {
-      assert(await isInStream(createNote.object.replies, remoteNote.id, token))
-    })
-  })
-
   describe('Collection page with an ownerless item', () => {
     let actor = null
     let token = null
@@ -7738,221 +7284,6 @@ describe('onepage.pub', () => {
       })
       const body = await res.text()
       assert.strictEqual(res.status, 200, body)
-    })
-  })
-
-  describe('Reading local objects expands remote references selectively', () => {
-    let actor = null
-    let token = null
-    let peer = null
-    let pair = null
-    let localItem = null
-    let collectionPage = null
-    let note = null
-    const keyId = `https://localhost:${FIFTH_PORT}/remote-reader#main-key`
-    const remoteReader = {
-      id: `https://localhost:${FIFTH_PORT}/remote-reader`,
-      type: 'Person',
-      preferredUsername: 'remote-reader'
-    }
-    const remoteInReplyTo = {
-      id: `https://localhost:${FIFTH_PORT}/parent-note`,
-      type: 'Note',
-      contentMap: {
-        en: 'A remote parent note'
-      }
-    }
-    const remoteItem = {
-      id: `https://localhost:${FIFTH_PORT}/remote-item`,
-      type: 'Note',
-      name: 'Remote item',
-      contentMap: {
-        en: 'A remote collection item'
-      }
-    }
-
-    before(async () => {
-      [actor, token] = await registerActor()
-      pair = await generateKeyPair('rsa', {
-        modulusLength: 2048,
-        privateKeyEncoding: {
-          type: 'pkcs1',
-          format: 'pem'
-        },
-        publicKeyEncoding: {
-          type: 'pkcs1',
-          format: 'pem'
-        }
-      })
-      remoteReader.publicKey = {
-        id: keyId,
-        owner: remoteReader.id,
-        publicKeyPem: pair.publicKey
-      }
-      peer = https.createServer(
-        {
-          key: fs.readFileSync('localhost.key'),
-          cert: fs.readFileSync('localhost.crt')
-        },
-        (req, res) => {
-          let body = null
-          if (req.url === '/remote-reader') {
-            body = remoteReader
-          } else if (req.url === '/parent-note') {
-            body = remoteInReplyTo
-          } else if (req.url === '/remote-item') {
-            body = remoteItem
-          }
-          if (body) {
-            res.writeHead(200, {
-              'Content-Type': AS2_MEDIA_TYPE
-            })
-            res.end(JSON.stringify({
-              '@context': AS2_CONTEXT,
-              ...body
-            }))
-          } else {
-            res.writeHead(404)
-            res.end('Not found')
-          }
-        }
-      )
-      await new Promise((resolve, reject) => {
-        peer.on('error', reject)
-        peer.listen(FIFTH_PORT, resolve)
-      })
-      localItem = await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        to: PUBLIC,
-        type: 'Create',
-        object: {
-          type: 'Note',
-          inReplyTo: remoteInReplyTo.id,
-          contentMap: {
-            en: 'A local collection item'
-          }
-        }
-      })
-      collectionPage = await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        to: PUBLIC,
-        type: 'Create',
-        object: {
-          type: 'OrderedCollectionPage',
-          orderedItems: [
-            localItem.object.id,
-            remoteItem.id
-          ],
-          nameMap: {
-            en: 'Collection page with local and remote references'
-          }
-        }
-      })
-      note = await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        to: PUBLIC,
-        type: 'Create',
-        object: {
-          type: 'Note',
-          inReplyTo: remoteInReplyTo.id,
-          contentMap: {
-            en: 'A local note with a remote parent'
-          }
-        }
-      })
-    })
-
-    after(async () => {
-      await new Promise((resolve) => peer.close(resolve))
-    })
-
-    const getObjectAsRemoteReader = async (id) => {
-      const date = new Date().toUTCString()
-      const header = await signRequest(
-        keyId,
-        pair.privateKey,
-        'GET',
-        id,
-        date
-      )
-      const res = await fetch(id, {
-        headers: {
-          Accept: AS2,
-          Signature: header,
-          Date: date
-        }
-      })
-      const body = await res.text()
-      assert.strictEqual(res.status, 200, body)
-      return JSON.parse(body)
-    }
-
-    describe('Collection items', () => {
-      it('expands local items but not remote items for a remote subject', async () => {
-        const object = await getObjectAsRemoteReader(collectionPage.object.id)
-        assert.strictEqual(object.id, collectionPage.object.id)
-        assert.strictEqual(object.type, 'OrderedCollectionPage')
-        assert.ok(Array.isArray(object.orderedItems))
-        assert.strictEqual(object.orderedItems.length, 2)
-        assert.strictEqual(object.orderedItems[0].id, localItem.object.id)
-        assert.strictEqual(
-          object.orderedItems[0].contentMap.en,
-          'A local collection item'
-        )
-        assert.strictEqual(object.orderedItems[0].inReplyTo, remoteInReplyTo.id)
-        assert.strictEqual(object.orderedItems[1], remoteItem.id)
-      })
-
-      it('expands local items and remote items for a local subject', async () => {
-        const object = await getObject(collectionPage.object.id, token)
-        assert.strictEqual(object.id, collectionPage.object.id)
-        assert.strictEqual(object.type, 'OrderedCollectionPage')
-        assert.ok(Array.isArray(object.orderedItems))
-        assert.strictEqual(object.orderedItems.length, 2)
-        assert.strictEqual(object.orderedItems[0].id, localItem.object.id)
-        assert.strictEqual(
-          object.orderedItems[0].contentMap.en,
-          'A local collection item'
-        )
-        assert.strictEqual(object.orderedItems[0].inReplyTo.id, remoteInReplyTo.id)
-        assert.strictEqual(
-          object.orderedItems[0].inReplyTo.contentMap.en,
-          remoteInReplyTo.contentMap.en
-        )
-        assert.strictEqual(object.orderedItems[1].id, remoteItem.id)
-        assert.strictEqual(
-          object.orderedItems[1].contentMap.en,
-          remoteItem.contentMap.en
-        )
-      })
-    })
-
-    describe('Non-collection object properties', () => {
-      it('does not expand remote properties for a remote subject', async () => {
-        const object = await getObjectAsRemoteReader(note.object.id)
-        assert.strictEqual(object.id, note.object.id)
-        assert.strictEqual(object.type, 'Note')
-        assert.strictEqual(
-          object.contentMap.en,
-          'A local note with a remote parent'
-        )
-        assert.strictEqual(object.inReplyTo, remoteInReplyTo.id)
-      })
-
-      it('expands remote properties for a local subject', async () => {
-        const object = await getObject(note.object.id, token)
-        assert.strictEqual(object.id, note.object.id)
-        assert.strictEqual(object.type, 'Note')
-        assert.strictEqual(
-          object.contentMap.en,
-          'A local note with a remote parent'
-        )
-        assert.strictEqual(object.inReplyTo.id, remoteInReplyTo.id)
-        assert.strictEqual(
-          object.inReplyTo.contentMap.en,
-          remoteInReplyTo.contentMap.en
-        )
-      })
     })
   })
 })
