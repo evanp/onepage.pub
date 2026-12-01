@@ -139,25 +139,6 @@ const doActivity = async (actor, token, activity) => {
   return await res.json()
 }
 
-const failActivity = async (actor, token, activity) => {
-  const res = await fetch(actor.outbox, {
-    method: 'POST',
-    headers: {
-      'Content-Type':
-        'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
-      Authorization: `Bearer ${token}`
-    },
-    body: JSON.stringify(activity)
-  })
-  const body = await res.text()
-  if (res.status >= 200 && res.status <= 299) {
-    throw new Error(
-      `Good status code ${res.status} for activity that should fail: ${body}`
-    )
-  }
-  return res.status
-}
-
 const getObject = async (id, token = null) => {
   const headers = {
     Accept:
@@ -232,75 +213,6 @@ const getProxy = async (id, actor, token) => {
 const canGetProxy = async (id, actor, token) => {
   const result = await getProxy(id, actor, token)
   return !!result
-}
-
-const getAuthCode = async (actor, cookie, scope = 'read write') => {
-  const state = crypto.randomBytes(16).toString('hex')
-  const authz = actor.endpoints.oauthAuthorizationEndpoint
-  const responseType = 'code'
-  const codeVerifier = crypto.randomBytes(32).toString('hex')
-  const codeChallenge = base64URLEncode(
-    crypto.createHash('sha256').update(codeVerifier).digest()
-  )
-  const qs = querystring.stringify({
-    response_type: responseType,
-    client_id: CLIENT_ID,
-    redirect_uri: REDIRECT_URI,
-    scope,
-    state,
-    code_challenge_method: 'S256',
-    code_challenge: codeChallenge
-  })
-  const res = await fetch(`${authz}?${qs}`, {
-    headers: { Cookie: cookie }
-  })
-  const body = await res.text()
-  const csrfToken = body.match(/name="csrf_token" value="(.+?)"/)[1]
-  const res2 = await fetch(authz, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      Cookie: cookie
-    },
-    body: querystring.stringify({
-      csrf_token: csrfToken,
-      client_id: CLIENT_ID,
-      redirect_uri: REDIRECT_URI,
-      scope,
-      state,
-      code_challenge: codeChallenge
-    }),
-    redirect: 'manual'
-  })
-  const location = res2.headers.get('Location')
-  const locUrl = new URL(location)
-  const code = locUrl.searchParams.get('code')
-  return [code, codeVerifier]
-}
-
-const getTokens = async (actor, code, codeVerifier) => {
-  const tokUrl = actor.endpoints.oauthTokenEndpoint
-  const res3 = await fetch(tokUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded'
-    },
-    body: querystring.stringify({
-      grant_type: 'authorization_code',
-      code,
-      redirect_uri: REDIRECT_URI,
-      code_verifier: codeVerifier,
-      client_id: CLIENT_ID
-    })
-  })
-  const body3 = await res3.json()
-  return [body3.access_token, body3.refresh_token]
-}
-
-const getAccessToken = async (actor, cookie, scope = 'read write') => {
-  const [code, codeVerifier] = await getAuthCode(actor, cookie, scope)
-  const [accessToken] = await getTokens(actor, code, codeVerifier)
-  return accessToken
 }
 
 const base64URLEncode = (str) =>
@@ -4273,6 +4185,100 @@ describe('Local API', () => {
       }
     })
 
+    const getAuthCode = async (actor, cookie, scope = 'read write') => {
+      const state = crypto.randomBytes(16).toString('hex')
+      const authz = actor.endpoints.oauthAuthorizationEndpoint
+      const responseType = 'code'
+      const codeVerifier = crypto.randomBytes(32).toString('hex')
+      const codeChallenge = base64URLEncode(
+        crypto.createHash('sha256').update(codeVerifier).digest()
+      )
+      const qs = querystring.stringify({
+        response_type: responseType,
+        client_id: CLIENT_ID,
+        redirect_uri: REDIRECT_URI,
+        scope,
+        state,
+        code_challenge_method: 'S256',
+        code_challenge: codeChallenge
+      })
+      const res = await request.get(`${localPath(authz)}?${qs}`)
+        .set('Cookie', cookie)
+        .expect(200)
+      const csrfMatch = res.text.match(/name="csrf_token" value="(.+?)"/)
+      assert.ok(csrfMatch)
+      const csrfToken = csrfMatch[1]
+      const res2 = await request.post(localPath(authz))
+        .type('form')
+        .set('Cookie', cookie)
+        .send({
+          csrf_token: csrfToken,
+          client_id: CLIENT_ID,
+          redirect_uri: REDIRECT_URI,
+          scope,
+          state,
+          code_challenge: codeChallenge
+        })
+        .redirects(0)
+        .expect(302)
+      const location = res2.headers.location
+      assert.ok(location)
+      const locUrl = new URL(location)
+      const redirectUrl = new URL(REDIRECT_URI)
+      assert.strictEqual(locUrl.origin, redirectUrl.origin)
+      assert.strictEqual(locUrl.pathname, redirectUrl.pathname)
+      assert.strictEqual(locUrl.searchParams.get('state'), state)
+      const code = locUrl.searchParams.get('code')
+      assert.ok(code)
+      return [code, codeVerifier]
+    }
+
+    const getTokens = async (actor, code, codeVerifier) => {
+      const tokUrl = actor.endpoints.oauthTokenEndpoint
+      const res = await request.post(localPath(tokUrl))
+        .type('form')
+        .send({
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: REDIRECT_URI,
+          code_verifier: codeVerifier,
+          client_id: CLIENT_ID
+        })
+        .expect(200)
+      assert.ok(res.body.access_token)
+      assert.ok(res.body.refresh_token)
+      return [res.body.access_token, res.body.refresh_token]
+    }
+
+    const getAccessToken = async (actor, cookie, scope = 'read write') => {
+      const [code, codeVerifier] = await getAuthCode(actor, cookie, scope)
+      const [accessToken] = await getTokens(actor, code, codeVerifier)
+      return accessToken
+    }
+
+    const mockPrivateNote = (actor, name) => {
+      const path = `/notes/${name}`
+      const note = {
+        '@context': AS2_CONTEXT,
+        id: `https://oauth-objects.example${path}`,
+        type: 'Note',
+        attributedTo: 'https://oauth-objects.example/author',
+        to: [actor.id],
+        contentMap: { en: 'Hello, world!' }
+      }
+      const mock = nock('https://oauth-objects.example')
+        .get(path)
+        .reply(async function (request) {
+          const signature = request.headers.get('signature') || ''
+          const keyId = signature.match(/(?:^|,)\s*keyId="([^"]+)"/)?.[1]
+          if (keyId !== idOf(actor.publicKey)) {
+            return [403, 'Forbidden']
+          }
+          return [200, JSON.stringify(note), { 'Content-Type': AS2_MEDIA_TYPE }]
+        })
+      return { note, mock }
+    }
+
     describe('OAuth authorization endpoint', () => {
       let actor = null
       let cookie = null
@@ -4448,6 +4454,179 @@ describe('Local API', () => {
           201,
           `Bad status code ${res.status}: ${body}`
         )
+      })
+    })
+
+    describe('OAuth 2.0 read-only scope', () => {
+      let actor = null
+      let cookie = null
+      let token = null
+      let note = null
+      let mock = null
+      before(async () => {
+        [actor, , cookie] = await registerActor()
+        const fixture = mockPrivateNote(actor, 'read-only')
+        note = fixture.note
+        mock = fixture.mock
+      })
+      it('can get read-only access code', async () => {
+        token = await getAccessToken(actor, cookie, 'read')
+        assert.ok(token)
+      })
+      it('can use the read-only access token to read local', async () => {
+        const pendingFollowers = await getObject(
+          actor.pendingFollowers.id,
+          token
+        )
+        assert.strictEqual(pendingFollowers.totalItems, 0)
+      })
+      it('can use the read-only access token to read remote', async () => {
+        assert.strictEqual(mock.isDone(), false)
+        const remoteNote = await getProxy(note.id, actor, token)
+        assert.ok(remoteNote)
+        assert.strictEqual(remoteNote.contentMap?.en, 'Hello, world!')
+        assert.strictEqual(remoteNote.id, note.id)
+        assert.ok(mock.isDone())
+      })
+      it('cannot use the read-only access token to write', async () => {
+        const status = await failActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          type: 'IntransitiveActivity'
+        })
+        assert.strictEqual(status, 403)
+      })
+    })
+
+    describe('OAuth 2.0 write-only scope', () => {
+      let actor = null
+      let cookie = null
+      let token = null
+      let note = null
+      let mock = null
+      before(async () => {
+        [actor, , cookie] = await registerActor()
+        const fixture = mockPrivateNote(actor, 'write-only')
+        note = fixture.note
+        mock = fixture.mock
+      })
+      it('can get write-only access code', async () => {
+        token = await getAccessToken(actor, cookie, 'write')
+        assert.ok(token)
+      })
+      it('can use the write-only access token to write', async () => {
+        const activity = await doActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          type: 'IntransitiveActivity'
+        })
+        assert.ok(activity)
+      })
+      it('cannot use the write-only access token to read local', async () => {
+        const res = await request.get(localPath(actor.pendingFollowers.id))
+          .set('Authorization', `Bearer ${token}`)
+        assert.strictEqual(res.status, 403)
+      })
+      it('cannot use the write-only access token to read remote', async () => {
+        const res = await request.post(localPath(actor.endpoints.proxyUrl))
+          .type('form')
+          .set('Authorization', `Bearer ${token}`)
+          .send({ id: note.id })
+        assert.strictEqual(res.status, 401)
+        assert.strictEqual(mock.isDone(), false)
+      })
+    })
+
+    describe('Cannot use authorization code as access token', () => {
+      let actor = null
+      let code = null
+      let note = null
+      let mock = null
+      before(async () => {
+        let cookie = null;
+        [actor, , cookie] = await registerActor();
+        [code] = await getAuthCode(actor, cookie)
+        assert.strictEqual(typeof code, 'string')
+        assert.ok(code)
+        const fixture = mockPrivateNote(actor, 'authorization-code')
+        note = fixture.note
+        mock = fixture.mock
+      })
+      it('cannot use the authorization code to read', async () => {
+        const res = await request.get(localPath(actor.pendingFollowers.id))
+          .set('Authorization', `Bearer ${code}`)
+        assert.strictEqual(res.status, 401)
+        const authHeader = res.headers['www-authenticate']
+        assert.ok(authHeader)
+        const auth = parseAuthenticateHeader(authHeader)
+        assert.strictEqual(auth.error, 'invalid_token')
+        assert.ok(auth.error_description)
+      })
+      it('cannot use the authorization code to write', async () => {
+        const status = await failActivity(actor, code, {
+          '@context': AS2_CONTEXT,
+          type: 'IntransitiveActivity'
+        })
+        assert.strictEqual(status, 401)
+      })
+      it('cannot use the authorization code to read through proxy', async () => {
+        const res = await request.post(localPath(actor.endpoints.proxyUrl))
+          .type('form')
+          .set('Authorization', `Bearer ${code}`)
+          .send({ id: note.id })
+        assert.strictEqual(res.status, 401)
+        const authHeader = res.headers['www-authenticate']
+        assert.ok(authHeader)
+        const auth = parseAuthenticateHeader(authHeader)
+        assert.strictEqual(auth.error, 'invalid_token')
+        assert.ok(auth.error_description)
+        assert.strictEqual(mock.isDone(), false)
+      })
+    })
+
+    describe('Cannot use refresh token as access token', () => {
+      let actor = null
+      let refreshToken = null
+      let note = null
+      let mock = null
+      before(async () => {
+        let cookie = null;
+        [actor, , cookie] = await registerActor()
+        const [code, codeVerifier] = await getAuthCode(actor, cookie);
+        [, refreshToken] = await getTokens(actor, code, codeVerifier)
+        assert.strictEqual(typeof refreshToken, 'string')
+        assert.ok(refreshToken)
+        const fixture = mockPrivateNote(actor, 'refresh-token')
+        note = fixture.note
+        mock = fixture.mock
+      })
+      it('cannot use the refresh token to read', async () => {
+        const res = await request.get(localPath(actor.pendingFollowers.id))
+          .set('Authorization', `Bearer ${refreshToken}`)
+        assert.strictEqual(res.status, 401)
+        const authHeader = res.headers['www-authenticate']
+        assert.ok(authHeader)
+        const auth = parseAuthenticateHeader(authHeader)
+        assert.strictEqual(auth.error, 'invalid_token')
+        assert.ok(auth.error_description)
+      })
+      it('cannot use the authorization code to write', async () => {
+        const status = await failActivity(actor, refreshToken, {
+          '@context': AS2_CONTEXT,
+          type: 'IntransitiveActivity'
+        })
+        assert.strictEqual(status, 401)
+      })
+      it('cannot use the authorization code to read through proxy', async () => {
+        const res = await request.post(localPath(actor.endpoints.proxyUrl))
+          .type('form')
+          .set('Authorization', `Bearer ${refreshToken}`)
+          .send({ id: note.id })
+        assert.strictEqual(res.status, 401)
+        const authHeader = res.headers['www-authenticate']
+        assert.ok(authHeader)
+        const auth = parseAuthenticateHeader(authHeader)
+        assert.strictEqual(auth.error, 'invalid_token')
+        assert.ok(auth.error_description)
+        assert.strictEqual(mock.isDone(), false)
       })
     })
 
@@ -6156,10 +6335,6 @@ describe('onepage.pub', () => {
     server.listen(MAIN_PORT)
     await once(server, 'listening')
     remote = await startServer(REMOTE_PORT)
-    nock('https://client.example')
-      .persist()
-      .get('/client')
-      .reply(200, JSON.stringify(defaultClient), { 'Content-Type': AS2 })
   })
 
   after(async () => {
@@ -7003,222 +7178,6 @@ describe('onepage.pub', () => {
 
     it('other is no longer in pending following', async () => {
       assert(!(await isInStream(actor2.pendingFollowing, follow, token2)))
-    })
-  })
-
-  describe('OAuth 2.0 read-only scope', () => {
-    let actor = null
-    let cookie = null
-    let token = null
-    let note = null
-    before(async () => {
-      [actor, , cookie] = await registerActor()
-      const [actor2, token2] = await registerActor(REMOTE_PORT)
-      const activity = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [actor.id],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, world!'
-          }
-        }
-      })
-      note = activity.object
-    })
-    it('can get read-only access code', async () => {
-      token = await getAccessToken(actor, cookie, 'read')
-      assert.ok(token)
-    })
-    it('can use the read-only access token to read local', async () => {
-      // This is a private collection so should only be available to the actor
-      const pendingFollowers = await getObject(
-        actor.pendingFollowers.id,
-        token
-      )
-      assert.strictEqual(pendingFollowers.totalItems, 0)
-    })
-    it('can use the read-only access token to read remote', async () => {
-      const remoteNote = await getProxy(note.id, actor, token)
-      assert.ok(remoteNote)
-      assert.strictEqual(remoteNote.contentMap?.en, 'Hello, world!')
-    })
-    it('cannot use the read-only access token to write', async () => {
-      const status = await failActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        type: 'IntransitiveActivity'
-      })
-      assert.strictEqual(status, 403)
-    })
-  })
-
-  describe('OAuth 2.0 write-only scope', () => {
-    let actor = null
-    let cookie = null
-    let token = null
-    let note = null
-    before(async () => {
-      [actor, , cookie] = await registerActor()
-      const [actor2, token2] = await registerActor(REMOTE_PORT)
-      const activity = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [actor.id],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, world!'
-          }
-        }
-      })
-      note = activity.object
-    })
-    it('can get write-only access code', async () => {
-      token = await getAccessToken(actor, cookie, 'write')
-      assert.ok(token)
-    })
-    it('can use the write-only access token to write', async () => {
-      const activity = await doActivity(actor, token, {
-        '@context': AS2_CONTEXT,
-        type: 'IntransitiveActivity'
-      })
-      assert.ok(activity)
-    })
-    it('cannot use the write-only access token to read local', async () => {
-      // This is a private collection so should only be available to the actor
-      const res = await fetch(actor.pendingFollowers.id, {
-        headers: {
-          Authorization: `Bearer ${token}`
-        }
-      })
-      assert.strictEqual(res.status, 403)
-    })
-    it('cannot use the write-only access token to read remote', async () => {
-      assert(!(await canGetProxy(note.id, actor, token)))
-    })
-  })
-
-  describe('Cannot use authorization code as access token', () => {
-    let actor = null
-    let code = null
-    let note = null
-    before(async () => {
-      let cookie = null;
-      [actor, , cookie] = await registerActor()
-      code = await getAuthCode(actor, cookie)
-      const [actor2, token2] = await registerActor(REMOTE_PORT)
-      const activity = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [actor.id],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, world!'
-          }
-        }
-      })
-      note = activity.object
-    })
-    it('cannot use the authorization code to read', async () => {
-      // This is a private collection so should only be available to the actor
-      const res = await fetch(actor.pendingFollowers.id, {
-        headers: {
-          Authorization: `Bearer ${code}`
-        }
-      })
-      assert.strictEqual(res.status, 401)
-      const authHeader = res.headers.get('WWW-Authenticate')
-      assert.ok(authHeader)
-      const auth = parseAuthenticateHeader(authHeader)
-      assert.strictEqual(auth.error, 'invalid_token')
-      assert.ok(auth.error_description)
-    })
-    it('cannot use the authorization code to write', async () => {
-      const status = await failActivity(actor, code, {
-        '@context': AS2_CONTEXT,
-        type: 'IntransitiveActivity'
-      })
-      assert.strictEqual(status, 401)
-    })
-    it('cannot use the authorization code to read through proxy', async () => {
-      const res = await fetch(actor.endpoints.proxyUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Authorization: `Bearer ${code}`
-        },
-        body: querystring.stringify({ id: note.id })
-      })
-      assert.strictEqual(res.status, 401)
-      const authHeader = res.headers.get('WWW-Authenticate')
-      assert.ok(authHeader)
-      const auth = parseAuthenticateHeader(authHeader)
-      assert.strictEqual(auth.error, 'invalid_token')
-      assert.ok(auth.error_description)
-    })
-  })
-
-  describe('Cannot use refresh token as access token', () => {
-    let actor = null
-    let refreshToken = null
-    let note = null
-    before(async () => {
-      let cookie = null;
-      [actor, , cookie] = await registerActor()
-      const [code, codeVerifier] = await getAuthCode(actor, cookie);
-      [, refreshToken] = await getTokens(actor, code, codeVerifier)
-      const [actor2, token2] = await registerActor(REMOTE_PORT)
-      const activity = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [actor.id],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, world!'
-          }
-        }
-      })
-      note = activity.object
-    })
-    it('cannot use the refresh token to read', async () => {
-      // This is a private collection so should only be available to the actor
-      const res = await fetch(actor.pendingFollowers.id, {
-        headers: {
-          Authorization: `Bearer ${refreshToken}`
-        }
-      })
-      assert.strictEqual(res.status, 401)
-      const authHeader = res.headers.get('WWW-Authenticate')
-      assert.ok(authHeader)
-      const auth = parseAuthenticateHeader(authHeader)
-      assert.strictEqual(auth.error, 'invalid_token')
-      assert.ok(auth.error_description)
-    })
-    it('cannot use the authorization code to write', async () => {
-      const status = await failActivity(actor, refreshToken, {
-        '@context': AS2_CONTEXT,
-        type: 'IntransitiveActivity'
-      })
-      assert.strictEqual(status, 401)
-    })
-    it('cannot use the authorization code to read through proxy', async () => {
-      const res = await fetch(actor.endpoints.proxyUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Authorization: `Bearer ${refreshToken}`
-        },
-        body: querystring.stringify({ id: note.id })
-      })
-      assert.strictEqual(res.status, 401)
-      const authHeader = res.headers.get('WWW-Authenticate')
-      assert.ok(authHeader)
-      const auth = parseAuthenticateHeader(authHeader)
-      assert.strictEqual(auth.error, 'invalid_token')
-      assert.ok(auth.error_description)
     })
   })
 })
