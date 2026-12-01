@@ -4424,6 +4424,84 @@ describe('Local API', () => {
       })
     })
 
+    describe('Stats headers', () => {
+      const username = 'statspeer'
+      let actor
+      let token
+      let remoteActivity
+
+      const assertStats = (res) => {
+        const header = res.headers['server-timing']
+        assert.ok(header)
+        const timing = parseTiming(header)
+        for (const metric of ['db', 'http']) {
+          assert.ok(timing[metric])
+          for (const param of ['dur', 'count']) {
+            assert.ok(timing[metric][param], `Missing ${metric}.${param}`)
+            timing[metric][param] = Number(timing[metric][param])
+            assert.ok(
+              Number.isFinite(timing[metric][param]) && timing[metric][param] >= 0,
+              `Invalid ${metric}.${param}`
+            )
+          }
+          assert.ok(Number.isSafeInteger(timing[metric].count))
+        }
+        assert.ok(timing.db.count > 0)
+        return timing
+      }
+
+      before(async () => {
+        [actor, token] = await registerActor()
+        remoteActivity = {
+          id: nockFormat({ username, type: 'Activity', num: 1, domain: PEER_DOMAIN }),
+          type: 'IntransitiveActivity',
+          to: actor.id
+        }
+        const res = await deliverPeer(username, actor.inbox, remoteActivity)
+        assert.strictEqual(res.status, 202, res.text)
+      })
+
+      it('GET actor returns numeric stats', async () => {
+        const res = await request.get(localPath(actor.id))
+          .set('Accept', AS2)
+          .expect(200)
+        assertStats(res)
+      })
+
+      it('GET inbox page containing a remote activity returns numeric stats', async () => {
+        const inbox = await getObject(actor.inbox, token)
+        const res = await request.get(localPath(idOf(inbox.first)))
+          .set('Accept', AS2)
+          .set('Authorization', `Bearer ${token}`)
+          .expect(200)
+        assert.ok(res.body.orderedItems.some(item => item.id === remoteActivity.id))
+        assertStats(res)
+      })
+
+      it('counts a mocked remote fetch and resets HTTP stats for the cached request', async () => {
+        const noteId = nockFormat({ username, type: 'Note', num: 1, domain: PEER_DOMAIN })
+        assert.strictEqual(getRequestHeaders(noteId), undefined)
+        const res = await request.post(localPath(actor.endpoints.proxyUrl))
+          .type('form')
+          .set('Authorization', `Bearer ${token}`)
+          .send({ id: noteId })
+          .expect(200)
+        assert.ok(getRequestHeaders(noteId))
+        assert.strictEqual(res.body.id, noteId)
+        assert.ok(assertStats(res).http.count > 0)
+
+        const cached = await request.post(localPath(actor.endpoints.proxyUrl))
+          .type('form')
+          .set('Authorization', `Bearer ${token}`)
+          .send({ id: noteId })
+          .expect(200)
+        assert.strictEqual(cached.body.id, noteId)
+        const timing = assertStats(cached)
+        assert.strictEqual(timing.http.count, 0)
+        assert.strictEqual(timing.http.dur, 0)
+      })
+    })
+
     describe('HTTP Signature with fragment in ID', () => {
       const username = 'signaturepeer'
       let actor
@@ -6605,103 +6683,6 @@ describe('onepage.pub', () => {
       )
       assert(body5.includes('Authorize'))
       assert(body5.includes(CLIENT_ID))
-    })
-  })
-
-  describe('Stats headers', async () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-      await settle(MAIN_PORT)
-      await settle(REMOTE_PORT)
-      const follow = await doActivity(actor2, token2, {
-        to: actor1.id,
-        type: 'Follow',
-        object: actor1.id
-      })
-      await settle(REMOTE_PORT)
-      await settle(MAIN_PORT)
-      await doActivity(actor1, token1, {
-        to: actor2.id,
-        type: 'Accept',
-        object: follow.id
-      })
-      await settle(MAIN_PORT)
-      await settle(REMOTE_PORT)
-      for (let i = 0; i < 50; i++) {
-        await doActivity(actor1, token1, {
-          to: actor1.followers,
-          type: 'IntransitiveActivity'
-        })
-      }
-      await settle(MAIN_PORT)
-      await settle(REMOTE_PORT)
-    })
-    it('GET actor returns stats', async () => {
-      const res = await fetch(actor1.id)
-      assert.ok(res.ok)
-      assert.strictEqual(res.status, 200)
-      assert.ok(res.headers.get('Server-Timing'))
-      const timing = parseTiming(res.headers.get('Server-Timing'))
-      assert.ok(timing.db)
-      assert.ok(timing.db.dur)
-      assert.ok(timing.db.count)
-      assert.ok(timing.http)
-      assert.ok(timing.http.dur)
-      assert.ok(timing.http.count)
-    })
-    it('GET inbox page returns stats', async () => {
-      let res
-      res = await fetch(actor1.inbox, {
-        headers: {
-          Authorization: `Bearer ${token1}`
-        }
-      })
-      assert.ok(res.ok)
-      const inbox = await res.json()
-      res = await fetch(inbox.first.id, {
-        headers: {
-          Authorization: `Bearer ${token1}`
-        }
-      })
-      assert.strictEqual(res.status, 200)
-      assert.ok(res.headers.get('Server-Timing'))
-      const timing = parseTiming(res.headers.get('Server-Timing'))
-      assert.ok(timing.db)
-      assert.ok(timing.db.dur)
-      assert.ok(timing.db.count)
-      assert.ok(timing.http)
-      assert.ok(timing.http.dur)
-      assert.ok(timing.http.count)
-    })
-
-    it('GET remote inbox page returns stats', async () => {
-      let res
-      res = await fetch(actor2.inbox, {
-        headers: {
-          Authorization: `Bearer ${token2}`
-        }
-      })
-      assert.ok(res.ok)
-      const inbox = await res.json()
-      res = await fetch(inbox.first.id, {
-        headers: {
-          Authorization: `Bearer ${token2}`
-        }
-      })
-      assert.strictEqual(res.status, 200)
-      assert.ok(res.headers.get('Server-Timing'))
-      const timing = parseTiming(res.headers.get('Server-Timing'))
-      assert.ok(timing.db)
-      assert.ok(timing.db.dur)
-      assert.ok(timing.db.count)
-      assert.ok(timing.http)
-      assert.ok(timing.http.dur)
-      assert.ok(timing.http.count)
     })
   })
 

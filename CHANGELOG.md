@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Replace OAuth client metadata HTTPS test servers with nock fixtures, running the app under test in-process.
 - Run four application lifecycle tests in-process, preserving subprocess isolation for the import-and-exit check.
 - Replace two-server uncached Like tests with mocked remote fetches and signed deliveries, explicitly checking that the uncached Note is fetched.
+- Run Server-Timing tests with Supertest and mocked remotes, validating numeric metrics and HTTP counts for remote fetches and cache hits.
 
 ## [0.20.2] - 2026-10-21
 
