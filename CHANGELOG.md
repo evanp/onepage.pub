@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-02
+
 ### Fixed
 
 - Recognize compact Public identifiers when checking read access to remote objects.
@@ -981,7 +983,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Improved remove-object splicing and re-follow errors.
 - Fixed PURL URL handling.
 
-[Unreleased]: https://github.com/evanp/onepage.pub/compare/v0.20.2...HEAD
+[Unreleased]: https://github.com/evanp/onepage.pub/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/evanp/onepage.pub/compare/v0.20.2...v0.21.0
 [0.20.2]: https://github.com/evanp/onepage.pub/compare/v0.20.1...v0.20.2
 [0.20.1]: https://github.com/evanp/onepage.pub/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/evanp/onepage.pub/compare/v0.19.12...v0.20.0
