@@ -59,7 +59,7 @@
     "lint": "standard",
     "lint:fix": "standard --fix"
   },
-  "version": "0.20.2",
+  "version": "0.21.0",
   "engines": {
     "node": "^22.18.0 || ^24.2.0 || ^26.0.0"
   }
