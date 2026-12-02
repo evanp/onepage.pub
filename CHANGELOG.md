@@ -20,19 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Update the Node.js engine range to ^22.18.0 || ^24.2.0 || ^26.0.0.
-- Run single-server API tests with makeApp() and Supertest instead of separate server processes.
-- Use built-in activitypub-nock fixtures for 26 federation tests, replacing seven custom HTTPS peer stubs.
-- Replace OAuth client metadata HTTPS test servers with nock fixtures, running the app under test in-process.
-- Run four application lifecycle tests in-process, preserving subprocess isolation for the import-and-exit check.
-- Replace two-server uncached Like tests with mocked remote fetches and signed deliveries, explicitly checking that the uncached Note is fetched.
-- Run Server-Timing tests with Supertest and mocked remotes, validating numeric metrics and HTTP counts for remote fetches and cache hits.
-- Run 17 OAuth tests and five collection tests with Supertest and mocked remotes, replacing three HTTPS peer fixtures with nock.
-- Run Link types tests with Supertest and mocked remotes, separately checking outgoing deliveries, signed incoming activities, and proxy fetches.
-- Run 14 OAuth scope and token restriction tests with Supertest and private nock Note fixtures, checking that denied requests do not fetch remote content and authorization-code checks use the actual code.
-- Run eight proxy access tests with Supertest and nock, verifying signing key selection, access decisions, and cache isolation between users.
-- Run 30 more federation tests with Supertest and existing activitypub-nock fixtures, checking local state changes and outgoing deliveries between actions.
-- Update @evanp/activitypub-nock to 2.2.0 and replace custom ActivityPub nock fixtures with its overrides, access controls, and request capture APIs.
-- Run the final seven federation tests in-process with makeApp(), Supertest, and activitypub-nock, checking reply membership and cache invalidation without a remote app subprocess.
+- Run API and federation tests in-process with makeApp() and Supertest, using @evanp/activitypub-nock 2.2.0 for remote ActivityPub fixtures.
 
 ## [0.20.2] - 2026-10-21
 
