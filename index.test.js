@@ -1,10 +1,9 @@
 import { describe, before, after, it } from 'node:test'
-import { execFile, spawn } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import assert from 'node:assert'
 import querystring from 'node:querystring'
 import crypto from 'node:crypto'
 import path from 'node:path'
-import https from 'node:https'
 import fs from 'node:fs'
 import { promisify } from 'node:util'
 import supertest from 'supertest'
@@ -15,6 +14,7 @@ import {
   nockFormat,
   addFollower,
   addToCollection,
+  removeFromCollection,
   override,
   registerContext,
   allowAll,
@@ -39,12 +39,9 @@ import {
 import { makeApp } from './index.js'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
-import { once } from 'node:events'
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = 0
 
-const MAIN_PORT = 50941 // V
-const REMOTE_PORT = 51996 // Cr
 const BAD_PORT = 63546 // Cu
 
 const CLIENT_SELECTOR = { username: 'client', type: 'Application', num: 1, domain: 'client.example' }
@@ -76,30 +73,6 @@ const makeSupertestFetch = (client, origin) => async (input, init) => {
   })
 }
 
-const startServer = (port = MAIN_PORT, props = {}) => {
-  return new Promise((resolve, reject) => {
-    const server = spawn('node', ['index.js'], {
-      env: {
-        OPP_LOG_LEVEL: 'silent',
-        OPP_HOSTNAME: 'localhost',
-        ...process.env,
-        ...props,
-        OPP_PORT: port
-      }
-    })
-    server.on('error', reject)
-    server.stdout.on('data', (data) => {
-      if (data.toString().includes('Listening')) {
-        resolve(server)
-      }
-      console.log(`SERVER ${port}: ${data.toString()}`)
-    })
-    server.stderr.on('data', (data) => {
-      console.log(`SERVER ${port} ERROR: ${data.toString()}`)
-    })
-  })
-}
-
 const defaultClient = {
   '@context': [AS2_CONTEXT, 'https://purl.archive.org/socialweb/oauth'],
   type: 'Application',
@@ -110,131 +83,7 @@ const defaultClient = {
   }
 }
 
-const registerUser = (() => {
-  let i = 100
-  return async (port = MAIN_PORT) => {
-    i++
-    const username = `testuser${i}`
-    const password = `testpassword${i}`
-    const reg = await fetch(`https://localhost:${port}/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: querystring.stringify({
-        username,
-        password,
-        confirmation: password
-      })
-    })
-    const text = await reg.text()
-    const token = text.match(/<span class="token">(.*?)<\/span>/)[1]
-    const cookie = reg.headers.get('Set-Cookie')
-    return [username, token, password, cookie]
-  }
-})()
-
-const userToActor = async (username, port = MAIN_PORT) => {
-  const actorId = await actorIdOf(`${username}@localhost`, {
-    fetch: makeSupertestFetch(supertest(`https://localhost:${port}`), 'https://localhost')
-  })
-  assert.strictEqual(typeof actorId, 'string', `Could not discover actor for ${username}`)
-  const actorRes = await fetch(actorId)
-  assert.strictEqual(actorRes.status, 200)
-  return await actorRes.json()
-}
-
-const registerActor = async (port = MAIN_PORT) => {
-  const [username, token, , cookie] = await registerUser(port)
-  const actor = await userToActor(username, port)
-  return [actor, token, cookie]
-}
-
-const doActivity = async (actor, token, activity) => {
-  const res = await fetch(actor.outbox, {
-    method: 'POST',
-    headers: {
-      'Content-Type':
-        'application/ld+json; profile="https://www.w3.org/ns/activitystreams"',
-      Authorization: `Bearer ${token}`
-    },
-    body: JSON.stringify(activity)
-  })
-  if (res.status !== 201) {
-    const body = await res.text()
-    throw new Error(`Bad status code ${res.status}: ${body}`)
-  }
-  return await res.json()
-}
-
-const getObject = async (id, token = null) => {
-  const headers = {
-    Accept:
-      'application/ld+json; profile="https://www.w3.org/ns/activitystreams",application/activity+json,application/json'
-  }
-  if (token) {
-    headers.Authorization = `Bearer ${token}`
-  }
-  const res = await fetch(id, {
-    headers
-  })
-  if (res.status !== 200) {
-    throw new Error(`Bad status code ${res.status}`)
-  }
-  return await res.json()
-}
-
-const getMembers = async (collection, token = null) => {
-  const url = typeof collection === 'string' ? collection : collection.id
-  if (!url) {
-    throw new Error(`Invalid collection ${collection}`)
-  }
-  const coll = await getObject(url, token)
-  if ('orderedItems' in coll) {
-    return coll.orderedItems
-  } else if ('items' in coll) {
-    return coll.items
-  } else if ('first' in coll) {
-    let members = []
-    let pageObj = null
-    for (let page = coll.first; page; page = pageObj.next) {
-      const pageId = typeof page === 'string' ? page : page.id
-      pageObj = await getObject(pageId, token)
-      for (const prop of ['orderedItems', 'items']) {
-        if (prop in pageObj) {
-          members = members.concat(pageObj[prop])
-        }
-      }
-    }
-    return members
-  } else {
-    throw new Error(
-      `Invalid collection ${url}: no items, orderedItems, or first`
-    )
-  }
-}
-
-const isInStream = async (collection, object, token = null) => {
-  const objectId = typeof object === 'string' ? object : object.id
-  const members = await getMembers(collection, token)
-  return members.some((item) => item.id === objectId)
-}
-
 const idOf = (object) => typeof object === 'string' ? object : object.id
-
-const getProxy = async (id, actor, token) => {
-  const res = await fetch(actor.endpoints.proxyUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      Authorization: `Bearer ${token}`
-    },
-    body: querystring.stringify({ id })
-  })
-  if (res.status !== 200) {
-    return false
-  } else {
-    return await res.json()
-  }
-}
 
 const base64URLEncode = (str) =>
   str
@@ -242,18 +91,6 @@ const base64URLEncode = (str) =>
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
     .replace(/=/g, '')
-
-const settle = async (port = MAIN_PORT) => {
-  let count = null
-
-  do {
-    const res = await fetch(`https://localhost:${port}/queue`)
-    count = await res.json()
-    if (count > 0) {
-      await delay(1)
-    }
-  } while (count > 0)
-}
 
 function parseTiming (header) {
   const timing = {}
@@ -315,7 +152,7 @@ const makeLocalApp = async (props = {}) => {
   }
 }
 
-describe('Local API', () => {
+describe('onepage.pub', () => {
   let fixture
   let request
 
@@ -5799,6 +5636,236 @@ describe('Local API', () => {
         assert.strictEqual(delivered.object.contentMap.en, 'Hello, back!')
         assert.ok([].concat(delivered.to).some(item => idOf(item) === remoteActor.id))
       })
+
+      it("reply appears in original note's replies", async () => {
+        const original = await doActivity(actor, token, {
+          '@context': AS2_CONTEXT,
+          type: 'Create',
+          to: [PUBLIC],
+          object: {
+            type: 'Note',
+            contentMap: { en: 'Hello, world!' }
+          }
+        })
+        assert.deepStrictEqual(await getMembers(original.object.replies, token), [])
+
+        const replySelector = { username, type: 'Note', num: 2, domain: PEER_DOMAIN }
+        const replyProperties = {
+          to: [actor.id, PUBLIC],
+          inReplyTo: original.object.id,
+          contentMap: { en: 'Hello, back!' }
+        }
+        override(replySelector, replyProperties)
+        const reply = await makePeerObject(username, 'Note', 2, replyProperties)
+        const incoming = {
+          id: nockFormat({ username, type: 'Create', num: 2, domain: PEER_DOMAIN }),
+          type: 'Create',
+          actor: remoteActor.id,
+          to: [actor.id, PUBLIC],
+          object: reply
+        }
+        const res = await deliverPeer(username, actor.inbox, incoming)
+        assert.strictEqual(res.status, 202, res.text)
+
+        const replies = await getMembers(original.object.replies, token)
+        assert.strictEqual(replies.length, 1)
+        assert.strictEqual(replies[0].id, reply.id)
+        assert.strictEqual(idOf(replies[0].inReplyTo), original.object.id)
+        assert.strictEqual(replies[0].contentMap.en, 'Hello, back!')
+      })
+    })
+
+    describe('Remote Update Activity', () => {
+      const username = 'updateactivitypeer'
+      const noteSelector = { username, type: 'Note', num: 1, domain: PEER_DOMAIN }
+      let actor
+      let token
+      let remoteNote
+      let createNote
+      let updateNote
+
+      before(async () => {
+        [actor, token] = await registerActor()
+        const remoteActor = await makePeerActor(username)
+        const original = { contentMap: { en: 'Hello, world!' } }
+        override(noteSelector, original)
+        remoteNote = await makePeerObject(username, 'Note', 1, original)
+        const createSelector = { username, type: 'Create', num: 1, domain: PEER_DOMAIN }
+        createNote = {
+          id: nockFormat(createSelector),
+          type: 'Create',
+          actor: remoteActor.id,
+          to: [actor.id, PUBLIC],
+          object: remoteNote
+        }
+        override(createSelector, createNote)
+        const created = await deliverPeer(username, actor.inbox, createNote)
+        assert.strictEqual(created.status, 202, created.text)
+        const cached = await getProxy(remoteNote.id, actor, token)
+        assert.strictEqual(cached.contentMap.en, original.contentMap.en)
+        const originalActivities = await getMembers(actor.inbox, token)
+        const originalCreate = originalActivities.find(item => item.id === createNote.id)
+        assert.strictEqual(originalCreate.object?.contentMap?.en, original.contentMap.en)
+
+        const updated = {
+          contentMap: { en: 'Hello, world! (updated)' },
+          updated: '2026-12-02T12:00:00Z'
+        }
+        override(noteSelector, updated)
+        resetRequestHeaders()
+        const stillCached = await getProxy(remoteNote.id, actor, token)
+        assert.strictEqual(stillCached.contentMap.en, original.contentMap.en)
+        assert.strictEqual(getRequestHeaders(remoteNote.id), undefined)
+
+        const updateSelector = { username, type: 'Update', num: 1, domain: PEER_DOMAIN }
+        updateNote = {
+          id: nockFormat(updateSelector),
+          type: 'Update',
+          actor: remoteActor.id,
+          to: [actor.id, PUBLIC],
+          object: await makePeerObject(username, 'Note', 1, updated)
+        }
+        override(updateSelector, updateNote)
+        const response = await deliverPeer(username, actor.inbox, updateNote)
+        assert.strictEqual(response.status, 202, response.text)
+        await settle()
+      })
+
+      it('correct value in proxy', async () => {
+        const note = await getProxy(remoteNote.id, actor, token)
+        assert.strictEqual(note.contentMap.en, 'Hello, world! (updated)')
+        assert.ok(getRequestHeaders(remoteNote.id))
+      })
+
+      it('correct value for update in inbox', async () => {
+        const activities = await getMembers(actor.inbox, token)
+        const update = activities.find(item => item.id === updateNote.id)
+        assert.strictEqual(update.object?.contentMap?.en, 'Hello, world! (updated)')
+      })
+
+      it('correct value for create in inbox', async () => {
+        const activities = await getMembers(actor.inbox, token)
+        const create = activities.find(item => item.id === createNote.id)
+        assert.strictEqual(create.object?.contentMap?.en, 'Hello, world! (updated)')
+      })
+    })
+
+    describe('Remote Delete Activity', () => {
+      const username = 'deleteactivitypeer'
+      const noteSelector = { username, type: 'Note', num: 1, domain: PEER_DOMAIN }
+      let actor
+      let token
+      let remoteNote
+      let createNote
+
+      before(async () => {
+        [actor, token] = await registerActor()
+        const remoteActor = await makePeerActor(username)
+        const properties = { contentMap: { en: 'Hello, world!' } }
+        override(noteSelector, properties)
+        remoteNote = await makePeerObject(username, 'Note', 1, properties)
+        const createSelector = { username, type: 'Create', num: 1, domain: PEER_DOMAIN }
+        createNote = {
+          '@context': AS2_CONTEXT,
+          id: nockFormat(createSelector),
+          type: 'Create',
+          actor: remoteActor.id,
+          to: [PUBLIC],
+          object: remoteNote
+        }
+        override(createSelector, createNote)
+        const created = await deliverPeer(username, actor.inbox, createNote)
+        assert.strictEqual(created.status, 202, created.text)
+        const original = await getProxy(remoteNote.id, actor, token)
+        assert.strictEqual(original.type, 'Note')
+        assert.strictEqual(original.contentMap.en, 'Hello, world!')
+
+        override(noteSelector, {
+          type: 'Tombstone',
+          formerType: 'Note',
+          deleted: new Date().toISOString(),
+          contentMap: null
+        })
+        resetRequestHeaders()
+        const cached = await getProxy(remoteNote.id, actor, token)
+        assert.strictEqual(cached.type, 'Note')
+        assert.strictEqual(cached.contentMap.en, 'Hello, world!')
+        assert.strictEqual(getRequestHeaders(remoteNote.id), undefined)
+
+        const deleteSelector = { username, type: 'Delete', num: 1, domain: PEER_DOMAIN }
+        const deleted = {
+          '@context': AS2_CONTEXT,
+          id: nockFormat(deleteSelector),
+          type: 'Delete',
+          actor: remoteActor.id,
+          to: [PUBLIC],
+          object: remoteNote.id
+        }
+        override(deleteSelector, deleted)
+        const delivered = await deliverPeer(username, actor.inbox, deleted)
+        assert.strictEqual(delivered.status, 202, delivered.text)
+      })
+
+      it('correct value in proxy', async () => {
+        const res = await request.post(localPath(actor.endpoints.proxyUrl))
+          .type('form')
+          .set('Authorization', `Bearer ${token}`)
+          .send({ id: remoteNote.id })
+        assert.strictEqual(res.status, 410, res.text)
+        assert.strictEqual(res.body.id, remoteNote.id)
+        assert.strictEqual(res.body.type, 'Tombstone')
+        assert.ok(getRequestHeaders(remoteNote.id))
+      })
+
+      it('correct value for create in inbox', async () => {
+        const activities = await getMembers(actor.inbox, token)
+        const create = activities.find(activity => activity.id === createNote.id)
+        assert.ok(create)
+        assert.strictEqual(create.object?.id, remoteNote.id)
+        assert.strictEqual(create.object?.type, 'Tombstone')
+      })
+    })
+
+    describe('Remote Remove Activity', () => {
+      const username = 'removeactivitypeer'
+      const collectionSelector = { username, type: 'PagedCollection', num: 1, domain: PEER_DOMAIN }
+      const collectionId = nockFormat(collectionSelector)
+      let actor
+      let token
+
+      before(async () => {
+        [actor, token] = await registerActor()
+        await makePeerActor(username)
+        const note = await makePeerObject(username, 'Note', 1)
+        override(collectionSelector, { nameMap: { en: 'Greatest greetings' } })
+        addToCollection(username, 1, note.id, PEER_DOMAIN)
+        const original = await getProxy(collectionId, actor, token)
+        assert.strictEqual(original.totalItems, 1)
+        const page = await getProxy(idOf(original.first), actor, token)
+        assert.ok([].concat(page.items).some(item => idOf(item) === note.id))
+
+        removeFromCollection(username, 1, note.id, PEER_DOMAIN)
+        resetRequestHeaders()
+        const cached = await getProxy(collectionId, actor, token)
+        assert.strictEqual(cached.totalItems, 1)
+        assert.strictEqual(getRequestHeaders(collectionId), undefined)
+
+        const remove = await makePeerTransitive(username, 'Remove', 1, note.id)
+        const res = await deliverPeer(username, actor.inbox, {
+          ...remove,
+          target: collectionId,
+          to: [actor.id]
+        })
+        assert.strictEqual(res.status, 202, res.text)
+      })
+
+      it('correct count in proxy', async () => {
+        resetRequestHeaders()
+        const album = await getProxy(collectionId, actor, token)
+        assert.strictEqual(album.id, collectionId)
+        assert.strictEqual(album.totalItems, 0)
+        assert.ok(getRequestHeaders(collectionId), 'Remove must invalidate the cached collection')
+      })
     })
 
     describe('Remote Like Activity', () => {
@@ -7049,319 +7116,6 @@ describe('Local API', () => {
           })
         })
       })
-    })
-  })
-})
-
-describe('onepage.pub', () => {
-  let fixture = null
-  let server = null
-  let remote = null
-
-  before(async () => {
-    fixture = await makeLocalApp({
-      OPP_ORIGIN: `https://localhost:${MAIN_PORT}`,
-      OPP_HOSTNAME: 'localhost',
-      OPP_PORT: MAIN_PORT
-    })
-    server = https.createServer({
-      key: fs.readFileSync('localhost.key'),
-      cert: fs.readFileSync('localhost.crt')
-    }, fixture.app)
-    server.listen(MAIN_PORT)
-    await once(server, 'listening')
-    remote = await startServer(REMOTE_PORT)
-  })
-
-  after(async () => {
-    try {
-      if (server) await settle(MAIN_PORT)
-      if (remote) {
-        await settle(REMOTE_PORT)
-        remote.kill('SIGTERM')
-        await once(remote, 'exit')
-      }
-      if (server) {
-        await new Promise((resolve, reject) => {
-          server.close(err => err ? reject(err) : resolve())
-        })
-      }
-      if (fixture) await fixture.close()
-    } finally {
-      nock.cleanAll()
-    }
-  })
-
-  describe('Remote Create Activity', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let follow = null
-    let createNote = null
-    let createReply = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-      follow = await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: actor2.id,
-        type: 'Follow',
-        object: actor2.id
-      })
-      await settle(MAIN_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: actor1.id,
-        type: 'Accept',
-        object: follow.id
-      })
-      await settle(REMOTE_PORT)
-      createNote = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [actor2.followers],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, world!'
-          }
-        }
-      })
-      await settle(REMOTE_PORT)
-      createReply = await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: [actor2.id, actor2.followers],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, back!'
-          },
-          inReplyTo: createNote.object.id
-        }
-      })
-      await settle(MAIN_PORT)
-    })
-
-    it("reply appears in original note's replies", async () => {
-      assert(
-        await isInStream(createNote.object.replies, createReply.object, token2)
-      )
-    })
-  })
-
-  describe('Remote Update Activity', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let follow = null
-    let createNote = null
-    let updateNote = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-      follow = await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: actor2.id,
-        type: 'Follow',
-        object: actor2.id
-      })
-      await settle(MAIN_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: actor1.id,
-        type: 'Accept',
-        object: follow.id
-      })
-      await settle(REMOTE_PORT)
-      createNote = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, world!'
-          }
-        }
-      })
-      await settle(REMOTE_PORT)
-      updateNote = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC],
-        type: 'Update',
-        object: {
-          id: createNote.object.id,
-          contentMap: {
-            en: 'Hello, world! (updated)'
-          }
-        }
-      })
-      await settle(REMOTE_PORT)
-    })
-
-    it('correct value in proxy', async () => {
-      const note = await getProxy(createNote.object.id, actor1, token1)
-      assert.equal(note.contentMap.en, 'Hello, world! (updated)')
-    })
-
-    it('correct value for update in inbox', async () => {
-      const activities = await getMembers(actor1.inbox, token1)
-      const update = activities.find((a) => a.id === updateNote.id)
-      assert.strictEqual(
-        update.object?.contentMap?.en,
-        'Hello, world! (updated)'
-      )
-    })
-
-    it('correct value for create in inbox', async () => {
-      const activities = await getMembers(actor1.inbox, token1)
-      const create = activities.find((a) => a.id === createNote.id)
-      assert.strictEqual(
-        create.object?.contentMap?.en,
-        'Hello, world! (updated)'
-      )
-    })
-  })
-
-  describe('Remote Delete Activity', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let createNote = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-      const follow = await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: actor2.id,
-        type: 'Follow',
-        object: actor2.id
-      })
-      await settle(MAIN_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: actor1.id,
-        type: 'Accept',
-        object: follow.id
-      })
-      await settle(REMOTE_PORT)
-      createNote = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, world!'
-          }
-        }
-      })
-      await settle(REMOTE_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC],
-        type: 'Delete',
-        object: createNote.object.id
-      })
-      await settle(REMOTE_PORT)
-    })
-
-    it('correct value in proxy', async () => {
-      const res = await fetch(actor1.endpoints.proxyUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Authorization: `Bearer ${token1}`
-        },
-        body: querystring.stringify({ id: createNote.object.id })
-      })
-      assert.strictEqual(res.status, 410)
-      const ts = await res.json()
-      assert.strictEqual(ts.type, 'Tombstone')
-    })
-
-    it('correct value for create in inbox', async () => {
-      const activities = await getMembers(actor1.inbox, token1)
-      const create = activities.find((a) => a.id === createNote.id)
-      assert.strictEqual(create.object?.type, 'Tombstone')
-    })
-  })
-
-  describe('Remote Remove Activity', () => {
-    let actor1 = null
-    let token1 = null
-    let actor2 = null
-    let token2 = null
-    let createNote = null
-    let createAlbum = null
-    before(async () => {
-      [actor1, token1] = await registerActor();
-      [actor2, token2] = await registerActor(REMOTE_PORT)
-      const follow = await doActivity(actor1, token1, {
-        '@context': AS2_CONTEXT,
-        to: actor2.id,
-        type: 'Follow',
-        object: actor2.id
-      })
-      await settle(MAIN_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: actor1.id,
-        type: 'Accept',
-        object: follow.id
-      })
-      await settle(REMOTE_PORT)
-      createAlbum = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC],
-        type: 'Create',
-        object: {
-          type: 'Collection',
-          nameMap: {
-            en: 'Greatest greetings'
-          },
-          totalItems: 0,
-          items: []
-        }
-      })
-      await settle(REMOTE_PORT)
-      createNote = await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [PUBLIC],
-        type: 'Create',
-        object: {
-          type: 'Note',
-          contentMap: {
-            en: 'Hello, world!'
-          }
-        }
-      })
-      await settle(REMOTE_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [actor2.id, PUBLIC],
-        type: 'Add',
-        object: createNote.object.id,
-        target: createAlbum.object.id
-      })
-      await settle(REMOTE_PORT)
-      await doActivity(actor2, token2, {
-        '@context': AS2_CONTEXT,
-        to: [actor2.id, PUBLIC],
-        type: 'Remove',
-        object: createNote.object.id,
-        target: createAlbum.object.id
-      })
-      await settle(REMOTE_PORT)
-    })
-
-    it('correct count in proxy', async () => {
-      const album = await getProxy(createAlbum.object.id, actor1, token1)
-      assert.equal(album.totalItems, 0)
     })
   })
 })

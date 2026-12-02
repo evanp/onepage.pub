@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Run eight proxy access tests with Supertest and nock, verifying signing key selection, access decisions, and cache isolation between users.
 - Run 30 more federation tests with Supertest and existing activitypub-nock fixtures, checking local state changes and outgoing deliveries between actions.
 - Update @evanp/activitypub-nock to 2.2.0 and replace custom ActivityPub nock fixtures with its overrides, access controls, and request capture APIs.
+- Run the final seven federation tests in-process with makeApp(), Supertest, and activitypub-nock, checking reply membership and cache invalidation without a remote app subprocess.
 
 ## [0.20.2] - 2026-10-21
 
