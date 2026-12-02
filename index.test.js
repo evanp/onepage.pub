@@ -15,6 +15,13 @@ import {
   nockFormat,
   addFollower,
   addToCollection,
+  override,
+  registerContext,
+  allowAll,
+  denyAll,
+  allow,
+  mapActor,
+  resetAccess,
   makeActor,
   makeObject,
   nockSignature,
@@ -40,7 +47,8 @@ const MAIN_PORT = 50941 // V
 const REMOTE_PORT = 51996 // Cr
 const BAD_PORT = 63546 // Cu
 
-const CLIENT_ID = 'https://client.example/client'
+const CLIENT_SELECTOR = { username: 'client', type: 'Application', num: 1, domain: 'client.example' }
+const CLIENT_ID = nockFormat(CLIENT_SELECTOR)
 const REDIRECT_URI = 'https://client.example/oauth/callback'
 const AS2 =
   'application/ld+json; profile="https://www.w3.org/ns/activitystreams"'
@@ -4183,19 +4191,42 @@ describe('Local API', () => {
   })
   describe('OAuth clients', () => {
     before(() => {
-      nock('https://client.example')
-        .persist()
-        .get('/client')
-        .reply(200, JSON.stringify(defaultClient), { 'Content-Type': AS2 })
+      resetAccess()
+      nockSetup('oauth-objects.example')
+      nockSetup(CLIENT_SELECTOR.domain)
+      registerContext('https://purl.archive.org/socialweb/oauth', {
+        '@context': {
+          redirectURI: {
+            '@id': 'https://purl.archive.org/socialweb/oauth#redirectURI',
+            '@type': '@id'
+          }
+        }
+      })
+      mockClient(CLIENT_SELECTOR, defaultClient)
     })
 
     after(async () => {
       try {
         await settle()
       } finally {
+        resetAccess()
         nock.cleanAll()
       }
     })
+
+    const mockClient = (selector, client) => {
+      override(selector, {
+        ...client,
+        to: null,
+        attributedTo: null,
+        replies: null,
+        shares: null,
+        likes: null,
+        thread: null,
+        context: null,
+        'ostatus:conversation': null
+      })
+    }
 
     const getAuthCode = async (actor, cookie, scope = 'read write') => {
       const state = crypto.randomBytes(16).toString('hex')
@@ -4269,26 +4300,20 @@ describe('Local API', () => {
     }
 
     const mockPrivateNote = (actor, name) => {
-      const path = `/notes/${name}`
+      const domain = 'oauth-objects.example'
+      const username = name.replaceAll('-', '')
+      const selector = { username, type: 'Note', num: 1, domain }
       const note = {
-        '@context': AS2_CONTEXT,
-        id: `https://oauth-objects.example${path}`,
+        id: nockFormat(selector),
         type: 'Note',
-        attributedTo: 'https://oauth-objects.example/author',
+        attributedTo: nockFormat({ username, domain }),
         to: [actor.id],
         contentMap: { en: 'Hello, world!' }
       }
-      const mock = nock('https://oauth-objects.example')
-        .get(path)
-        .reply(async function (request) {
-          const signature = request.headers.get('signature') || ''
-          const keyId = signature.match(/(?:^|,)\s*keyId="([^"]+)"/)?.[1]
-          if (keyId !== idOf(actor.publicKey)) {
-            return [403, 'Forbidden']
-          }
-          return [200, JSON.stringify(note), { 'Content-Type': AS2_MEDIA_TYPE }]
-        })
-      return { note, mock }
+      override(selector, note)
+      mapActor(idOf(actor.publicKey), actor.id)
+      allow(selector, actor.id)
+      return note
     }
 
     describe('OAuth authorization endpoint', () => {
@@ -4474,12 +4499,9 @@ describe('Local API', () => {
       let cookie = null
       let token = null
       let note = null
-      let mock = null
       before(async () => {
         [actor, , cookie] = await registerActor()
-        const fixture = mockPrivateNote(actor, 'read-only')
-        note = fixture.note
-        mock = fixture.mock
+        note = mockPrivateNote(actor, 'read-only')
       })
       it('can get read-only access code', async () => {
         token = await getAccessToken(actor, cookie, 'read')
@@ -4493,12 +4515,12 @@ describe('Local API', () => {
         assert.strictEqual(pendingFollowers.totalItems, 0)
       })
       it('can use the read-only access token to read remote', async () => {
-        assert.strictEqual(mock.isDone(), false)
+        assert.strictEqual(getRequestHeaders(note.id), undefined)
         const remoteNote = await getProxy(note.id, actor, token)
         assert.ok(remoteNote)
         assert.strictEqual(remoteNote.contentMap?.en, 'Hello, world!')
         assert.strictEqual(remoteNote.id, note.id)
-        assert.ok(mock.isDone())
+        assert.ok(getRequestHeaders(note.id))
       })
       it('cannot use the read-only access token to write', async () => {
         const status = await failActivity(actor, token, {
@@ -4514,12 +4536,9 @@ describe('Local API', () => {
       let cookie = null
       let token = null
       let note = null
-      let mock = null
       before(async () => {
         [actor, , cookie] = await registerActor()
-        const fixture = mockPrivateNote(actor, 'write-only')
-        note = fixture.note
-        mock = fixture.mock
+        note = mockPrivateNote(actor, 'write-only')
       })
       it('can get write-only access code', async () => {
         token = await getAccessToken(actor, cookie, 'write')
@@ -4543,7 +4562,7 @@ describe('Local API', () => {
           .set('Authorization', `Bearer ${token}`)
           .send({ id: note.id })
         assert.strictEqual(res.status, 401)
-        assert.strictEqual(mock.isDone(), false)
+        assert.strictEqual(getRequestHeaders(note.id), undefined)
       })
     })
 
@@ -4551,16 +4570,13 @@ describe('Local API', () => {
       let actor = null
       let code = null
       let note = null
-      let mock = null
       before(async () => {
         let cookie = null;
         [actor, , cookie] = await registerActor();
         [code] = await getAuthCode(actor, cookie)
         assert.strictEqual(typeof code, 'string')
         assert.ok(code)
-        const fixture = mockPrivateNote(actor, 'authorization-code')
-        note = fixture.note
-        mock = fixture.mock
+        note = mockPrivateNote(actor, 'authorization-code')
       })
       it('cannot use the authorization code to read', async () => {
         const res = await request.get(localPath(actor.pendingFollowers.id))
@@ -4590,7 +4606,7 @@ describe('Local API', () => {
         const auth = parseAuthenticateHeader(authHeader)
         assert.strictEqual(auth.error, 'invalid_token')
         assert.ok(auth.error_description)
-        assert.strictEqual(mock.isDone(), false)
+        assert.strictEqual(getRequestHeaders(note.id), undefined)
       })
     })
 
@@ -4598,7 +4614,6 @@ describe('Local API', () => {
       let actor = null
       let refreshToken = null
       let note = null
-      let mock = null
       before(async () => {
         let cookie = null;
         [actor, , cookie] = await registerActor()
@@ -4606,9 +4621,7 @@ describe('Local API', () => {
         [, refreshToken] = await getTokens(actor, code, codeVerifier)
         assert.strictEqual(typeof refreshToken, 'string')
         assert.ok(refreshToken)
-        const fixture = mockPrivateNote(actor, 'refresh-token')
-        note = fixture.note
-        mock = fixture.mock
+        note = mockPrivateNote(actor, 'refresh-token')
       })
       it('cannot use the refresh token to read', async () => {
         const res = await request.get(localPath(actor.pendingFollowers.id))
@@ -4638,7 +4651,7 @@ describe('Local API', () => {
         const auth = parseAuthenticateHeader(authHeader)
         assert.strictEqual(auth.error, 'invalid_token')
         assert.ok(auth.error_description)
-        assert.strictEqual(mock.isDone(), false)
+        assert.strictEqual(getRequestHeaders(note.id), undefined)
       })
     })
 
@@ -4692,7 +4705,10 @@ describe('Local API', () => {
       const hash = crypto.createHash('sha256').update(codeVerifier).digest()
       const codeChallenge = base64URLEncode(hash)
       const nonAS2ClientId = 'https://non-as2-client.example/client'
-      const mismatchUriClientId = 'https://mismatched-client.example/client'
+      const mismatchClientSelector = { username: 'client', type: 'Application', num: 1, domain: 'mismatched-client.example' }
+      const mismatchUriClientId = nockFormat(mismatchClientSelector)
+      const missingClientSelector = { username: 'client', domain: 'dne.example' }
+      const missingClientId = nockFormat(missingClientSelector)
 
       before(async () => {
         [actor, , cookie] = await registerActor()
@@ -4710,14 +4726,13 @@ describe('Local API', () => {
           id: mismatchUriClientId,
           redirectURI: 'https://mismatch.example/callback'
         }
-        nock('https://mismatched-client.example')
-          .persist()
-          .get('/client')
-          .reply(200, JSON.stringify(mismatchUriClient), { 'Content-Type': AS2 })
-        nock('https://dne.example')
-          .persist()
-          .get('/client')
-          .reply(404)
+        nockSetup(mismatchClientSelector.domain)
+        mockClient(mismatchClientSelector, mismatchUriClient)
+        nockSetup(missingClientSelector.domain)
+        setActorStatus(missingClientSelector.username, 404, missingClientSelector.domain)
+      })
+      after(() => {
+        clearActorStatus(missingClientSelector.username, missingClientSelector.domain)
       })
       it('refuses client ID that is not an HTTPS URL', async () => {
         const responseType = 'code'
@@ -4738,9 +4753,11 @@ describe('Local API', () => {
         )
       })
       it('refuses client ID that does not exist', async () => {
+        const remoteResponse = await fetch(missingClientId)
+        assert.strictEqual(remoteResponse.status, 404)
         const qs = querystring.stringify({
           response_type: responseType,
-          client_id: 'https://dne.example/client',
+          client_id: missingClientId,
           redirect_uri: REDIRECT_URI,
           scope,
           state,
@@ -4773,7 +4790,9 @@ describe('Local API', () => {
       })
       it('refuses client ID that does not have a matching redirectURI', async () => {
         const res0 = await fetch(mismatchUriClientId)
+        assert.strictEqual(res0.status, 200)
         const json0 = await res0.json()
+        assert.strictEqual(json0.redirectURI, 'https://mismatch.example/callback')
         assert.notEqual(json0.redirectURI, REDIRECT_URI)
         const qs = querystring.stringify({
           response_type: responseType,
@@ -4975,6 +4994,12 @@ describe('Local API', () => {
   })
 
   describe('Collection pages with mocked remote items', () => {
+    const COLLECTION_ITEMS_DOMAIN = 'collection-items.example'
+
+    before(() => {
+      nockSetup(COLLECTION_ITEMS_DOMAIN)
+    })
+
     after(async () => {
       try {
         await settle()
@@ -4987,8 +5012,9 @@ describe('Local API', () => {
       let actor = null
       let token = null
       let collection = null
+      const remoteSelector = { username: 'ownerless', type: 'Note', num: 1, domain: COLLECTION_ITEMS_DOMAIN }
       const remoteObject = {
-        id: 'https://collection-items.example/ownerless',
+        id: nockFormat(remoteSelector),
         type: 'Note',
         to: [],
         contentMap: {
@@ -5000,13 +5026,21 @@ describe('Local API', () => {
       before(async () => {
         [actor, token] = await registerActor()
         remoteObject.to = [actor.id]
-        nock('https://collection-items.example')
-          .persist()
-          .get('/ownerless')
-          .reply(200, JSON.stringify({
-            '@context': AS2_CONTEXT,
-            ...remoteObject
-          }), { 'Content-Type': AS2_MEDIA_TYPE })
+        override(remoteSelector, {
+          '@context': AS2_CONTEXT,
+          ...remoteObject,
+          attributedTo: null,
+          replies: null,
+          shares: null,
+          likes: null,
+          thread: null,
+          context: null,
+          'ostatus:conversation': null
+        })
+        const remoteResponse = await fetch(remoteObject.id)
+        assert.strictEqual(remoteResponse.status, 200)
+        const servedObject = await remoteResponse.json()
+        assert.strictEqual(Object.hasOwn(servedObject, 'attributedTo'), false)
         collection = await doActivity(actor, token, {
           '@context': AS2_CONTEXT,
           to: PUBLIC,
@@ -5039,21 +5073,36 @@ describe('Local API', () => {
       let actor = null
       let token = null
       let collection = null
+      const remoteSelector = { username: 'privateactor', domain: COLLECTION_ITEMS_DOMAIN }
       const remoteActor = {
-        id: 'https://collection-items.example/private-actor',
+        id: nockFormat(remoteSelector),
         type: 'Person',
         name: 'Private Remote Actor'
       }
 
       before(async () => {
         [actor, token] = await registerActor()
-        nock('https://collection-items.example')
-          .persist()
-          .get('/private-actor')
-          .reply(200, JSON.stringify({
-            '@context': AS2_CONTEXT,
-            ...remoteActor
-          }), { 'Content-Type': AS2_MEDIA_TYPE })
+        override(remoteSelector, {
+          '@context': AS2_CONTEXT,
+          ...remoteActor,
+          preferredUsername: null,
+          summary: null,
+          inbox: null,
+          outbox: null,
+          followers: null,
+          following: null,
+          liked: null,
+          to: null,
+          publicKey: null,
+          url: null,
+          endpoints: null
+        })
+        const remoteResponse = await fetch(remoteActor.id)
+        assert.strictEqual(remoteResponse.status, 200)
+        const servedActor = await remoteResponse.json()
+        for (const property of ['to', 'cc', 'bto', 'bcc', 'audience']) {
+          assert.strictEqual(Object.hasOwn(servedActor, property), false)
+        }
         collection = await doActivity(actor, token, {
           '@context': AS2_CONTEXT,
           to: PUBLIC,
@@ -5174,6 +5223,7 @@ describe('Local API', () => {
     const PEER_DOMAIN = 'peer.example'
 
     before(() => {
+      resetAccess()
       resetBodies()
       resetRequestHeaders()
       resetInbox()
@@ -5184,6 +5234,7 @@ describe('Local API', () => {
       try {
         await settle()
       } finally {
+        resetAccess()
         nock.cleanAll()
       }
     })
@@ -5874,45 +5925,37 @@ describe('Local API', () => {
       let followers
       let self
 
-      const mockNote = (name, audience, allowedKeys, content) => {
-        const path = `/proxy-access/${name}`
-        const note = {
-          '@context': AS2_CONTEXT,
-          id: `https://${PEER_DOMAIN}${path}`,
-          type: 'Note',
-          attributedTo: actor2.id,
-          to: audience,
-          contentMap: { en: content }
+      const mockNote = async (num, audience, allowedActors, content) => {
+        const selector = { username, type: 'Note', num, domain: PEER_DOMAIN }
+        const properties = { to: audience, contentMap: { en: content } }
+        override(selector, properties)
+        if (allowedActors === null) {
+          allowAll(selector)
+        } else {
+          denyAll(selector)
+          for (const actorId of allowedActors) {
+            allow(selector, actorId)
+          }
         }
-        const requestKeys = []
-        nock(`https://${PEER_DOMAIN}`)
-          .persist()
-          .get(path)
-          .reply(async function (request) {
-            const signature = request.headers.get('signature') || ''
-            const keyId = signature.match(/(?:^|,)\s*keyId="([^"]+)"/)?.[1]
-            requestKeys.push(keyId)
-            if (allowedKeys && !allowedKeys.includes(keyId)) {
-              return [403, 'Forbidden']
-            }
-            return [200, JSON.stringify(note), { 'Content-Type': AS2_MEDIA_TYPE }]
-          })
-        return { note, requestKeys }
+        const note = await makePeerObject(username, 'Note', num, properties)
+        return { note, isPublic: audience.includes(PUBLIC) }
       }
 
       const checkProxy = async (fixture, actor, token, status) => {
-        const requestCount = fixture.requestKeys.length
+        resetRequestHeaders()
+        assert.strictEqual(getRequestHeaders(fixture.note.id), undefined)
         const res = await request.post(localPath(actor.endpoints.proxyUrl))
           .type('form')
           .set('Authorization', `Bearer ${token}`)
           .send({ id: fixture.note.id })
         assert.strictEqual(res.status, status, res.text)
-        const keys = fixture.requestKeys.slice(requestCount)
-        if (!fixture.note.to.includes(PUBLIC)) {
-          assert.ok(keys.length > 0, 'Restricted notes must be fetched for each reader')
+        const headers = getRequestHeaders(fixture.note.id)
+        if (!fixture.isPublic) {
+          assert.ok(headers, 'Restricted notes must be fetched for each reader')
         }
-        for (const key of keys) {
-          assert.strictEqual(key, idOf(actor.publicKey))
+        if (headers) {
+          const keyId = (headers.signature || '').match(/(?:^|,)\s*keyId="([^"]+)"/)?.[1]
+          assert.strictEqual(keyId, idOf(actor.publicKey))
         }
         if (status === 200) {
           assert.deepStrictEqual(res.body, fixture.note)
@@ -5924,11 +5967,13 @@ describe('Local API', () => {
         [actor3, token3] = await registerActor()
         actor2 = await makePeerActor(username)
         addFollower(username, actor1.id, PEER_DOMAIN)
-        const readerKey = idOf(actor1.publicKey)
-        pub = mockNote('public', [PUBLIC], null, 'Hello, world!')
-        priv = mockNote('private', [actor1.id], [readerKey], `Hello, ${actor1.name}!`)
-        followers = mockNote('followers', [idOf(actor2.followers)], [readerKey], 'Hello, followers!')
-        self = mockNote('self', [actor2.id], [idOf(actor2.publicKey)], 'Hello, self!')
+        for (const actor of [actor1, actor2, actor3]) {
+          mapActor(idOf(actor.publicKey), actor.id)
+        }
+        pub = await mockNote(1, [PUBLIC], null, 'Hello, world!')
+        priv = await mockNote(2, [actor1.id], [actor1.id], `Hello, ${actor1.name}!`)
+        followers = await mockNote(3, [idOf(actor2.followers)], [actor1.id], 'Hello, followers!')
+        self = await mockNote(4, [actor2.id], [actor2.id], 'Hello, self!')
       })
 
       it('follower can get public note through proxy', async () => {
@@ -5982,13 +6027,19 @@ describe('Local API', () => {
         const num = ++nextObject
         let activity
         let object
-        const makeRemoteObject = (id) => ({
-          '@context': AS2_CONTEXT,
-          ...structuredClone(typeof src === 'function' ? src() : src),
-          id,
-          attributedTo: actor2.id,
-          to: [PUBLIC]
-        })
+        const makeRemoteObject = (objectNum) => {
+          const properties = structuredClone(typeof src === 'function' ? src() : src)
+          const selector = { username, type: properties.type, num: objectNum, domain: PEER_DOMAIN }
+          const remoteObject = {
+            '@context': AS2_CONTEXT,
+            ...properties,
+            id: nockFormat(selector),
+            attributedTo: actor2.id,
+            to: [PUBLIC]
+          }
+          override(selector, remoteObject)
+          return remoteObject
+        }
 
         it('can create ' + desc, async () => {
           activity = await doActivity(actor1, token1, {
@@ -6028,24 +6079,18 @@ describe('Local API', () => {
         })
 
         it('can retrieve from the inbox after a signed remote Create ' + desc, async () => {
-          const activityPath = `/link-types/activities/${num}`
-          const objectPath = `/link-types/objects/${num}`
-          const remoteObject = makeRemoteObject(`https://${PEER_DOMAIN}${objectPath}`)
+          const remoteObject = makeRemoteObject(num)
+          const selector = { username, type: 'Create', num, domain: PEER_DOMAIN }
           const incoming = {
             '@context': AS2_CONTEXT,
-            id: `https://${PEER_DOMAIN}${activityPath}`,
+            id: nockFormat(selector),
             type: 'Create',
             actor: actor2.id,
             to: [actor1.id],
             cc: [PUBLIC],
             object: remoteObject
           }
-          nock(`https://${PEER_DOMAIN}`)
-            .persist()
-            .get(activityPath)
-            .reply(200, JSON.stringify(incoming), { 'Content-Type': AS2_MEDIA_TYPE })
-            .get(objectPath)
-            .reply(200, JSON.stringify(remoteObject), { 'Content-Type': AS2_MEDIA_TYPE })
+          override(selector, incoming)
           const res = await deliverPeer(username, actor1.inbox, incoming)
           assert.strictEqual(res.status, 202, res.text)
           const inbox = await getObject(actor1.inbox, token1)
@@ -6058,18 +6103,14 @@ describe('Local API', () => {
         })
 
         it('can retrieve through the local proxy ' + desc, async () => {
-          const objectPath = `/link-types/proxy/${num}`
-          const remoteObject = makeRemoteObject(`https://${PEER_DOMAIN}${objectPath}`)
-          const mock = nock(`https://${PEER_DOMAIN}`)
-            .get(objectPath)
-            .reply(200, JSON.stringify(remoteObject), { 'Content-Type': AS2_MEDIA_TYPE })
-          assert.strictEqual(mock.isDone(), false)
+          const remoteObject = makeRemoteObject(num + 1000)
+          assert.strictEqual(getRequestHeaders(remoteObject.id), undefined)
           const res = await request.post(localPath(actor1.endpoints.proxyUrl))
             .type('form')
             .set('Authorization', `Bearer ${token1}`)
             .send({ id: remoteObject.id })
             .expect(200)
-          assert.ok(mock.isDone())
+          assert.ok(getRequestHeaders(remoteObject.id))
           assert.strictEqual(res.body.id, remoteObject.id)
           testFn(res.body)
         })

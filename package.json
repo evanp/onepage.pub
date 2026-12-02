@@ -45,7 +45,7 @@
     "winston": "^3.19.0"
   },
   "devDependencies": {
-    "@evanp/activitypub-nock": "^2.1.1",
+    "@evanp/activitypub-nock": "^2.2.0",
     "activitypub-webfinger": "^0.5.1",
     "nock": "^15.0.7",
     "standard": "^17.1.2"
