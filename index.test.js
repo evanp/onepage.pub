@@ -317,6 +317,24 @@ describe('onepage.pub', () => {
     } while (count > 0)
   }
 
+  describe('app.models', () => {
+    it('exposes a models object', () => {
+      assert.ok(fixture.app.models)
+      assert.strictEqual(typeof fixture.app.models, 'object')
+    })
+
+    for (const name of ['ActivityObject', 'Activity', 'Collection', 'RemoteActivity']) {
+      it(`exposes the ${name} constructor`, async () => {
+        const Model = fixture.app.models?.[name]
+        assert.strictEqual(typeof Model, 'function')
+        assert.strictEqual(Model.name, name)
+        const id = 'https://objectstorage.example/objects/1'
+        const instance = new Model({ id })
+        assert.strictEqual(await instance.id(), id)
+      })
+    }
+  })
+
   describe('Root object', () => {
     it('can get the root object', async () => {
       const res = await request.get(localPath(`${LOCAL_ORIGIN}/`))

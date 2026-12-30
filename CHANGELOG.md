@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Expose `ActivityObject`, `Activity`, `Collection`, and `RemoteActivity` through `app.models` for direct testing.
+
 ## [0.21.0] - 2026-12-02
 
 ### Fixed

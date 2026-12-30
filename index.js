@@ -5392,6 +5392,10 @@ export async function makeApp (env = {}) {
 
   await runAllMaintenance()
 
+  // Especially useful for testing.
+
+  app.models = { ActivityObject, Activity, Collection, RemoteActivity }
+
   return app
 }
 
