@@ -383,6 +383,71 @@ describe('onepage.pub', () => {
       })
     }
 
+    for (const type of [
+      'Key', 'PublicKey', 'CryptographicKey',
+      ['Key', 'Object'], ['Object', 'PublicKey'], ['Object', 'CryptographicKey']
+    ]) {
+      it(`brief() retains key fields for ${JSON.stringify(type)}`, async () => {
+        const { ActivityObject } = fixture.app.models
+        const owner = 'https://social.example/actors/1'
+        const publicKeyPem = 'test public key'
+        const object = new ActivityObject({ type, owner, publicKeyPem })
+        const brief = await object.brief()
+        assert.deepStrictEqual(brief.type, type)
+        assert.strictEqual(brief.owner, owner)
+        assert.strictEqual(brief.publicKeyPem, publicKeyPem)
+      })
+    }
+
+    for (const type of ['Note', ['Note', 'Object'], ['Object', 'Note']]) {
+      it(`brief() retains content and contentMap for ${JSON.stringify(type)}`, async () => {
+        const { ActivityObject } = fixture.app.models
+        const content = 'Good morning'
+        const contentMap = { fr: 'Bonjour' }
+        const object = new ActivityObject({ type, content, contentMap })
+        const brief = await object.brief()
+        assert.deepStrictEqual(brief.type, type)
+        assert.strictEqual(brief.content, content)
+        assert.deepStrictEqual(brief.contentMap, contentMap)
+      })
+    }
+
+    const firstPageId = 'https://social.example/pages/1'
+    for (const [type, first] of [
+      ['Collection', firstPageId],
+      ['OrderedCollection', { type: 'OrderedCollectionPage', id: firstPageId }],
+      [['Collection', 'ItemList'], { type: 'CollectionPage', id: firstPageId }],
+      [['ItemList', 'OrderedCollection'], firstPageId]
+    ]) {
+      it(`brief() retains the first page ID for ${JSON.stringify(type)}`, async () => {
+        const { ActivityObject } = fixture.app.models
+        const object = new ActivityObject({ type, first })
+        const brief = await object.brief()
+        assert.deepStrictEqual(brief.type, type)
+        assert.strictEqual(brief.first, firstPageId)
+      })
+    }
+
+    it('brief() omits first when the first page is a Link', async () => {
+      const { ActivityObject } = fixture.app.models
+      const object = new ActivityObject({
+        type: 'Collection',
+        first: { type: 'Link', href: firstPageId }
+      })
+      const brief = await object.brief()
+      assert.strictEqual(Object.hasOwn(brief, 'first'), false)
+    })
+
+    it('brief() omits first when the Link has its own ID', async () => {
+      const { ActivityObject } = fixture.app.models
+      const object = new ActivityObject({
+        type: 'Collection',
+        first: { type: 'Link', id: 'https://social.example/links/1', href: firstPageId }
+      })
+      const brief = await object.brief()
+      assert.strictEqual(Object.hasOwn(brief, 'first'), false)
+    })
+
     it('compressed() replaces an embedded actor with its ID', async () => {
       const { ActivityObject } = fixture.app.models
       const id = 'https://social.example/actors/1'

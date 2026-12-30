@@ -27,6 +27,10 @@ const references = [
   'subject', 'tag', 'target', 'to'
 ]
 
+function isLink (value) {
+  return [value?.type].flat().some(type => linkTypes.has(type))
+}
+
 async function filesFor (path) {
   if ((await stat(path)).isFile()) return [path]
   const files = (await readdir(path)).filter(name => name.endsWith('.jsonld')).sort()
@@ -73,7 +77,7 @@ async function exercise (data, models, check) {
     for (const key of addressKeys) {
       const ids = new Set()
       for (const value of [data[key] ?? []].flat()) {
-        if ([value?.type].flat().some(type => linkTypes.has(type))) continue
+        if (isLink(value)) continue
         const id = typeof value === 'string' ? value : value?.id
         if (typeof id === 'string' && id.length > 0) ids.add(id)
       }
@@ -99,7 +103,11 @@ async function exercise (data, models, check) {
         assert.deepEqual(brief.contentMap, data.contentMap)
       }
       if (collection && !page && data.first) {
-        assert.equal(brief.first, data.first.id ?? data.first.href ?? data.first, 'Incorrect first page reference')
+        if (isLink(data.first)) {
+          assert.equal(Object.hasOwn(brief, 'first'), false, 'Expected a Link-valued first to be omitted')
+        } else {
+          assert.equal(brief.first, data.first.id ?? data.first, 'Incorrect first page reference')
+        }
       }
     })
   }

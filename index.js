@@ -1464,32 +1464,29 @@ export async function makeApp (env = {}) {
       if (prop) {
         brief[prop] = value
       }
-      switch (await this.type()) {
-        case 'Key':
-        case 'PublicKey':
-        case 'CryptographicKey':
-          brief = {
-            ...brief,
-            owner: await this.prop('owner'),
-            publicKeyPem: await this.prop('publicKeyPem')
+      if (ActivityObject.hasMatchingType(await this.type(), ['Key', 'PublicKey', 'CryptographicKey'])) {
+        brief = {
+          ...brief,
+          owner: await this.prop('owner'),
+          publicKeyPem: await this.prop('publicKeyPem')
+        }
+      }
+      if (ActivityObject.hasMatchingType(await this.type(), ['Note'])) {
+        brief = {
+          ...brief,
+          content: await this.prop('content'),
+          contentMap: await this.prop('contentMap')
+        }
+      }
+      if (await this.isCollectionRoot()) {
+        if (!isPublic(this.#id)) {
+          const first = await this.prop('first')
+          if (typeof first === 'string') {
+            brief.first = first
+          } else if (typeof first === 'object' && first && typeof first.id === 'string' && (!first.type || !ActivityObject.isLinkType(first))) {
+            brief.first = first.id
           }
-          break
-        case 'Note':
-          brief = {
-            ...brief,
-            content: await this.prop('content'),
-            contentMap: await this.prop('contentMap')
-          }
-          break
-        case 'OrderedCollection':
-        case 'Collection':
-          if (!isPublic(this.#id)) {
-            brief = {
-              ...brief,
-              first: await toId(await this.prop('first'))
-            }
-          }
-          break
+        }
       }
       return brief
     }
