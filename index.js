@@ -4284,6 +4284,18 @@ export async function makeApp (env = {}) {
       if (!id) {
         throw new createError.BadRequest('Missing id')
       }
+      if (typeof id !== 'string') {
+        throw new createError.BadRequest('Wrong type for id parameter')
+      }
+      let url
+      try {
+        url = new URL(id)
+      } catch (err) {
+        throw new createError.BadRequest('Cannot parse id URL')
+      }
+      if (url.protocol !== 'https:') {
+        throw new createError.BadRequest('Invalid protocol for id URL')
+      }
       logger.debug(`Getting ${id} in proxyUrl`)
       const user = await User.fromActorId(req.auth?.subject)
       if (!user) {

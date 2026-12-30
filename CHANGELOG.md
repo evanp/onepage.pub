@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Recognize collections and pages when `type` is an array, and distinguish collection roots from pages in `Create`, `Add`, `Remove`, and `seekItem`.
 - Skip `null` and `undefined` values in top-level properties and their arrays during `ActivityObject.compressed()`.
 - Preserve key, note, and collection fields in `ActivityObject.brief()` when `type` is an array. Omit `first` when its value is a `Link`.
+- Return HTTP 400 from `proxyUrl` unless `id` is a single valid HTTPS URL.
 
 ### Added
 

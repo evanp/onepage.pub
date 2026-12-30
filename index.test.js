@@ -3672,17 +3672,20 @@ describe('onepage.pub', () => {
   describe('Cache bad fetches', async () => {
     let actor1
     let token1
-    const badId = `http://localhost:${BAD_PORT}/object/znpNn5glv8_x8gCQ1iRXq`
+    const badId = `https://localhost:${BAD_PORT}/object/znpNn5glv8_x8gCQ1iRXq`
+    const fetchBadId = () => request.post(localPath(actor1.endpoints.proxyUrl))
+      .type('form')
+      .set('Authorization', `Bearer ${token1}`)
+      .send({ id: badId })
+
     before(async () => {
       [actor1, token1] = await registerActor()
     })
     it('fails for a bad id', async () => {
-      const results = await getProxy(badId, actor1, token1)
-      assert.ok(!results)
+      await fetchBadId().expect(404)
     })
     it('fails again for the same id', async () => {
-      const results = await getProxy(badId, actor1, token1)
-      assert.ok(!results)
+      await fetchBadId().expect(404)
     })
   })
 
@@ -6220,6 +6223,25 @@ describe('onepage.pub', () => {
         followers = await mockNote(3, [idOf(actor2.followers)], [actor1.id], 'Hello, followers!')
         self = await mockNote(4, [actor2.id], [actor2.id], 'Hello, self!')
       })
+
+      for (const [description, body] of [
+        ['a missing id', {}],
+        ['an empty id', { id: '' }],
+        ['a malformed URL', { id: 'https://' }],
+        ['a relative URL', { id: '/notes/1' }],
+        ['a double-encoded id', { id: encodeURIComponent('https://peer.example/notes/1') }],
+        ['an HTTP URL', { id: 'http://peer.example/notes/1' }],
+        ['an FTP URL', { id: 'ftp://peer.example/notes/1' }],
+        ['multiple ids', { id: ['https://peer.example/notes/1', 'https://peer.example/notes/2'] }]
+      ]) {
+        it(`returns 400 for ${description}`, async () => {
+          const res = await request.post(localPath(actor1.endpoints.proxyUrl))
+            .type('form')
+            .set('Authorization', `Bearer ${token1}`)
+            .send(body)
+          assert.strictEqual(res.status, 400, res.text)
+        })
+      }
 
       it('follower can get public note through proxy', async () => {
         await checkProxy(pub, actor1, token1, 200)
