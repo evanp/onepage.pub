@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Fix server startup with `statuses` 3.x by using its named `message` export for HTTP error titles.
+- Allow npm 12 to run the install scripts for `sqlite3@6.0.1` and `bcrypt@6.0.0` so their native bindings are available after a clean install.
 
 ## [0.21.1] - 2026-12-30
 

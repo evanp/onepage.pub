@@ -63,5 +63,9 @@
   "version": "0.21.1",
   "engines": {
     "node": "^22.18.0 || ^24.2.0 || ^26.0.0"
+  },
+  "allowScripts": {
+    "sqlite3@6.0.1": true,
+    "bcrypt@6.0.0": true
   }
 }
