@@ -1614,7 +1614,17 @@ export async function makeApp (env = {}) {
 
     async compressed () {
       const object = await this.json()
+      Object.keys(object).forEach((prop) => {
+        if (object[prop] === null || object[prop] === undefined) {
+          delete object[prop]
+        } else if (Array.isArray(object[prop])) {
+          object[prop] = object[prop].filter((value) => value !== null && value !== undefined)
+        }
+      })
       const toIdOrValue = async (value) => {
+        if (value === null || value === undefined) {
+          throw new Error('Cannot get an id or value from undefined or null')
+        }
         const id = await new ActivityObject(value).id()
         if (id) {
           return id

@@ -391,6 +391,23 @@ describe('onepage.pub', () => {
       assert.strictEqual(compressed.actor, id)
     })
 
+    it('compressed() handles an undefined to property', async () => {
+      const { ActivityObject } = fixture.app.models
+      const id = 'https://social.example/actors/1'
+      const object = new ActivityObject({ actor: { id }, to: undefined })
+      const compressed = await object.compressed()
+      assert.strictEqual(compressed.to, undefined)
+      assert.strictEqual(compressed.actor, id)
+    })
+
+    it('compressed() skips null and undefined entries in a recipient array', async () => {
+      const { ActivityObject } = fixture.app.models
+      const id = 'https://social.example/actors/1'
+      const object = new ActivityObject({ to: [null, PUBLIC, undefined, { id }] })
+      const compressed = await object.compressed()
+      assert.deepStrictEqual(compressed.to, [PUBLIC, id])
+    })
+
     it('copyAddresseeProps() merges unique recipient IDs and skips Links', async () => {
       const { ActivityObject } = fixture.app.models
       const existing = 'https://social.example/actors/1'
