@@ -336,6 +336,53 @@ describe('onepage.pub', () => {
   })
 
   describe('ActivityObject', () => {
+    for (const [type, expected] of [
+      [['Collection', 'ItemList'], true],
+      [['ItemList', 'OrderedCollection'], true],
+      [['CollectionPage', 'Collection'], true],
+      [['Note', 'Article'], false]
+    ]) {
+      it(`isCollection() returns ${expected} for ${JSON.stringify(type)}`, async () => {
+        const { ActivityObject } = fixture.app.models
+        const object = new ActivityObject({ type })
+        assert.strictEqual(await object.isCollection(), expected)
+      })
+    }
+
+    for (const [type, expected] of [
+      ['CollectionPage', true],
+      ['OrderedCollectionPage', true],
+      ['Collection', false],
+      [['CollectionPage', 'Collection'], true],
+      [['ItemList', 'OrderedCollectionPage'], true],
+      [['Collection', 'OrderedCollection'], false]
+    ]) {
+      it(`isCollectionPage() returns ${expected} for ${JSON.stringify(type)}`, async () => {
+        const { ActivityObject } = fixture.app.models
+        const object = new ActivityObject({ type })
+        assert.strictEqual(await object.isCollectionPage(), expected)
+      })
+    }
+
+    for (const [type, expected] of [
+      ['Collection', true],
+      ['OrderedCollection', true],
+      [['ItemList', 'Collection'], true],
+      [['OrderedCollection', 'Collection'], true],
+      ['CollectionPage', false],
+      ['OrderedCollectionPage', false],
+      [['Collection', 'CollectionPage'], false],
+      [['CollectionPage', 'Collection'], false],
+      [['OrderedCollection', 'OrderedCollectionPage'], false],
+      ['Note', false]
+    ]) {
+      it(`isCollectionRoot() returns ${expected} for ${JSON.stringify(type)}`, async () => {
+        const { ActivityObject } = fixture.app.models
+        const object = new ActivityObject({ type })
+        assert.strictEqual(await object.isCollectionRoot(), expected)
+      })
+    }
+
     it('compressed() replaces an embedded actor with its ID', async () => {
       const { ActivityObject } = fixture.app.models
       const id = 'https://social.example/actors/1'

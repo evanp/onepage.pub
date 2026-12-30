@@ -1115,14 +1115,29 @@ export async function makeApp (env = {}) {
       return this.#json
     }
 
+    static isCollection (type) {
+      return ActivityObject.hasMatchingType(type, ['Collection', 'OrderedCollection'])
+    }
+
+    static isCollectionPage (type) {
+      return ActivityObject.hasMatchingType(type, ['CollectionPage', 'OrderedCollectionPage'])
+    }
+
+    static isCollectionRoot (type) {
+      return ActivityObject.isCollection(type) &&
+        !ActivityObject.isCollectionPage(type)
+    }
+
     async isCollection () {
-      return ['Collection', 'OrderedCollection'].includes(await this.type())
+      return ActivityObject.isCollection(await this.type())
     }
 
     async isCollectionPage () {
-      return ['CollectionPage', 'OrderedCollectionPage'].includes(
-        await this.type()
-      )
+      return ActivityObject.isCollectionPage(await this.type())
+    }
+
+    async isCollectionRoot () {
+      return ActivityObject.isCollectionRoot(await this.type())
     }
 
     async save (owner = null, addressees = null) {
@@ -1245,30 +1260,25 @@ export async function makeApp (env = {}) {
       return types[0]
     }
 
-    static isActivityType (type) {
+    static hasMatchingType (type, tomatch) {
       const types = Array.isArray(type) ? type : [type]
-      return types.some((t) => {
-        return (
-          ['Activity', 'IntransitiveActivity'].includes(t) ||
-        ActivityObject.#activityTypes.includes(t)
-        )
-      })
+      return types.some((t) => tomatch.includes(t))
+    }
+
+    static isActivityType (type) {
+      return ActivityObject.hasMatchingType(type, ['Activity', 'IntransitiveActivity', ...ActivityObject.#activityTypes])
     }
 
     static isObjectType (type) {
-      const types = Array.isArray(type) ? type : [type]
-      return types.some((t) => {
-        return (
-          [
-            'Object',
-            'Link',
-            'Collection',
-            'CollectionPage',
-            'OrderedCollection',
-            'OrderedCollectionPage'
-          ].includes(t) || ActivityObject.#objectTypes.includes(t)
-        )
-      })
+      return ActivityObject.hasMatchingType(type, [
+        'Object',
+        'Link',
+        'Collection',
+        'CollectionPage',
+        'OrderedCollection',
+        'OrderedCollectionPage',
+        ...ActivityObject.#objectTypes
+      ])
     }
 
     async cache (options = {}) {
@@ -1884,15 +1894,13 @@ export async function makeApp (env = {}) {
             object[prop] = await value.id()
           }
           // Add paging setup for collections
-          const types = Array.isArray(object.type) ? object.type : [object.type]
-          if (
-            types.some((t) => ['Collection', 'OrderedCollection'].includes(t)) &&
+          if (ActivityObject.isCollectionRoot(object.type) &&
           !('items' in object) &&
           !('orderedItems' in object)
           ) {
             object.id = await ActivityObject.makeId(object.type)
             const pageProps =
-            'OrderedCollection' in types
+              (ActivityObject.hasMatchingType(object.type, ['OrderedCollection']))
               ? { type: 'OrderedCollectionPage', orderedItems: [] }
               : { type: 'CollectionPage', items: [] }
             const page = new ActivityObject({
@@ -2130,7 +2138,7 @@ export async function makeApp (env = {}) {
           if (!(await target.id())) {
             throw new createError.BadRequest('No id for object to add to')
           }
-          if (!(await target.isCollection())) {
+          if (!(await target.isCollectionRoot())) {
             throw new createError.BadRequest("Can't add to a non-collection")
           }
           const targetOwner = await target.owner()
@@ -2179,7 +2187,7 @@ export async function makeApp (env = {}) {
           if (!(await target.id())) {
             throw new createError.BadRequest('No id for object to remove from')
           }
-          if (!(await target.isCollection())) {
+          if (!(await target.isCollectionRoot())) {
             throw new createError.BadRequest(
               "Can't remove from a non-collection"
             )
@@ -4946,7 +4954,7 @@ export async function makeApp (env = {}) {
       if (!(await obj.canRead(subject))) {
         throw new createError.NotFound('Object not found')
       }
-      if (!await obj.isCollection()) {
+      if (!await obj.isCollectionRoot()) {
         throw new createError.BadRequest('Not a collection')
       }
       const itemId = req.query?.item
@@ -5049,7 +5057,7 @@ export async function makeApp (env = {}) {
         output.universalClientID = true
       }
 
-      if (await obj.isCollection()) {
+      if (await obj.isCollectionRoot()) {
         output.seekItem = (await obj.id()) + '/seekItem'
       }
 

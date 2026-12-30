@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Fix `ActivityObject.compressed()` so it replaces embedded objects with their IDs in reference properties and collection items.
+- Recognize collections and pages when `type` is an array, and distinguish collection roots from pages in `Create`, `Add`, `Remove`, and `seekItem`.
 
 ### Added
 
