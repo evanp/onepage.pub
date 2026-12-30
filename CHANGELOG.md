@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.2] - 2026-12-30
+
 ### Fixed
 
 - Fix server startup with `statuses` 3.x by using its named `message` export for HTTP error titles.
@@ -1007,7 +1009,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Improved remove-object splicing and re-follow errors.
 - Fixed PURL URL handling.
 
-[Unreleased]: https://github.com/evanp/onepage.pub/compare/v0.21.1...HEAD
+[Unreleased]: https://github.com/evanp/onepage.pub/compare/v0.21.2...HEAD
+[0.21.2]: https://github.com/evanp/onepage.pub/compare/v0.21.1...v0.21.2
 [0.21.1]: https://github.com/evanp/onepage.pub/compare/v0.21.0...v0.21.1
 [0.21.0]: https://github.com/evanp/onepage.pub/compare/v0.20.2...v0.21.0
 [0.20.2]: https://github.com/evanp/onepage.pub/compare/v0.20.1...v0.20.2
