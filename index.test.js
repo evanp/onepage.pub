@@ -343,6 +343,27 @@ describe('onepage.pub', () => {
       const compressed = await object.compressed()
       assert.strictEqual(compressed.actor, id)
     })
+
+    it('copyAddresseeProps() merges unique recipient IDs and skips Links', async () => {
+      const { ActivityObject } = fixture.app.models
+      const existing = 'https://social.example/actors/1'
+      const added = 'https://social.example/actors/2'
+      const href = 'https://social.example/actors/3'
+      const object = {
+        type: 'Note',
+        to: [PUBLIC, existing],
+        cc: { type: 'Mention', href }
+      }
+      const activity = {
+        type: 'Create',
+        to: [existing, { type: 'Link', href }, { type: 'Person', id: added }],
+        cc: { type: 'Link', id: 'https://social.example/links/1', href }
+      }
+
+      await ActivityObject.copyAddresseeProps(object, activity)
+
+      assert.deepStrictEqual(object, { type: 'Note', to: [PUBLIC, existing, added] })
+    })
   })
 
   describe('Root object', () => {

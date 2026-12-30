@@ -1668,10 +1668,15 @@ export async function makeApp (env = {}) {
         const toValues = toArray(to[prop])
         const fromValues = toArray(from[prop])
         const merged = [...toValues, ...fromValues]
-        const ids = await Promise.all(merged.map((addressee) => toId(addressee)))
+        const filtered = merged.filter(
+          (value) => !ActivityObject.isLinkType(value)
+        )
+        const ids = await Promise.all(filtered.map((addressee) => toId(addressee)))
         const unique = [...new Set(ids)]
         if (unique.length > 0) {
           to[prop] = unique
+        } else {
+          delete to[prop]
         }
       }
     }

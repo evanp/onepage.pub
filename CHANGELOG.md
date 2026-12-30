@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Ignore `Link` objects when copying addressees and remove addressing properties left empty after filtering.
+
 ### Fixed
 
 - Fix `ActivityObject.compressed()` so it replaces embedded objects with their IDs in reference properties and collection items.

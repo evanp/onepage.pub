@@ -17,6 +17,7 @@ const activityTypes = new Set([
 ])
 
 const addressKeys = ['to', 'cc', 'bto', 'bcc', 'audience']
+const linkTypes = new Set(['Link', 'Mention', 'Hashtag'])
 const references = [
   'actor', 'attachment', 'attributedTo', 'audience', 'cc', 'context', 'current',
   'describes', 'first', 'following', 'followers', 'generator', 'icon', 'image',
@@ -68,13 +69,19 @@ async function exercise (data, models, check) {
     assert.deepEqual(ActivityObject.guessAddressees(data), addresses)
   })
   await check('copyAddresseeProps()', async () => {
+    const expected = {}
+    for (const key of addressKeys) {
+      const ids = new Set()
+      for (const value of [data[key] ?? []].flat()) {
+        if ([value?.type].flat().some(type => linkTypes.has(type))) continue
+        const id = typeof value === 'string' ? value : value?.id
+        if (typeof id === 'string' && id.length > 0) ids.add(id)
+      }
+      if (ids.size > 0) expected[key] = [...ids]
+    }
     const copy = {}
     await ActivityObject.copyAddresseeProps(copy, data)
-    for (const key of addressKeys) {
-      const values = [data[key] ?? []].flat()
-      const ids = values.map(value => value.id ?? value.href ?? value)
-      assert.deepEqual(copy[key] ?? [], [...new Set(ids)], key)
-    }
+    assert.deepEqual(copy, expected)
   })
 
   // Only objects without an ID can read missing optional fields without fetching.
