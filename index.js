@@ -23,7 +23,7 @@ import mime from 'mime'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import cors from 'cors'
-import statuses from 'statuses'
+import { message } from 'statuses'
 import { fileURLToPath } from 'node:url'
 import { once } from 'node:events'
 
@@ -5235,7 +5235,7 @@ export async function makeApp (env = {}) {
     res.set('Content-Type', 'application/problem+json')
     res.json({
       type: type || 'about:blank',
-      title: title || statuses(status),
+      title: title || message[status],
       status,
       detail
     })
