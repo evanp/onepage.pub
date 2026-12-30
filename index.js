@@ -1603,7 +1603,7 @@ export async function makeApp (env = {}) {
     }
 
     async compressed () {
-      const object = this.json()
+      const object = await this.json()
       const toIdOrValue = async (value) => {
         const id = await new ActivityObject(value).id()
         if (id) {

@@ -335,6 +335,16 @@ describe('onepage.pub', () => {
     }
   })
 
+  describe('ActivityObject', () => {
+    it('compressed() replaces an embedded actor with its ID', async () => {
+      const { ActivityObject } = fixture.app.models
+      const id = 'https://social.example/actors/1'
+      const object = new ActivityObject({ actor: { id } })
+      const compressed = await object.compressed()
+      assert.strictEqual(compressed.actor, id)
+    })
+  })
+
   describe('Root object', () => {
     it('can get the root object', async () => {
       const res = await request.get(localPath(`${LOCAL_ORIGIN}/`))
