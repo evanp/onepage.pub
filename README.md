@@ -12,6 +12,7 @@ This project has multiple goals. First, it's a demonstration of how to build an 
 - [Install](#install)
 - [Usage](#usage)
 - [API](#api)
+- [Testing](#testing)
 - [Maintainers](#maintainers)
 - [Contributing](#contributing)
 - [License](#license)
@@ -96,6 +97,17 @@ The server implements the expected side effects for the ActivityPub protocol:
 - `Block`
 - `Add`
 - `Remove`
+
+## Testing
+
+Run `npm test` for the regular test suite.
+
+To run the optional fuzz tests, clone
+[activitypub-fuzz-data](https://github.com/social-web-foundation/activitypub-fuzz-data)
+into `../activitypub-fuzz-data` and run `npm run test:fuzz` from this repository.
+The tests check how the AS2 models handle 10,000 randomly generated objects
+without fetching remote resources. To use a different directory or rerun a
+single `.jsonld` file, pass its path after `npm run test:fuzz --`.
 
 ## Status
 
