@@ -3157,7 +3157,7 @@ export async function makeApp (env = {}) {
       }
       const props = ['inbox', 'outbox', 'followers', 'following', 'liked']
       for (const prop of props) {
-        const pageProps = (prop === 'inbox') ? { to: undefined } : {}
+        const pageProps = (prop === 'inbox') ? { to: [] } : {}
         const coll = await Collection.empty(this.actorId, [PUBLIC], {
           nameMap: { en: `${this.username}'s ${prop}` }
         }, pageProps)
