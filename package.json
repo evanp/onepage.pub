@@ -53,6 +53,7 @@
   "scripts": {
     "start": "node index.js",
     "test": "node --test --test-reporter=spec",
+    "test:fuzz": "node fuzz.js",
     "test:grep": "node --test --test-reporter=spec --test-name-pattern",
     "test:only": "node --test --test-only --test-reporter=spec",
     "ver": "echo $npm_package_version",
