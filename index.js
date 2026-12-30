@@ -1911,8 +1911,8 @@ export async function makeApp (env = {}) {
             object.id = await ActivityObject.makeId(object.type)
             const pageProps =
               (ActivityObject.hasMatchingType(object.type, ['OrderedCollection']))
-              ? { type: 'OrderedCollectionPage', orderedItems: [] }
-              : { type: 'CollectionPage', items: [] }
+                ? { type: 'OrderedCollectionPage', orderedItems: [] }
+                : { type: 'CollectionPage', items: [] }
             const page = new ActivityObject({
               partOf: object.id,
               attributedTo: await actorObj.id(),
